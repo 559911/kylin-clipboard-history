@@ -2304,18 +2304,14 @@ class Picker:
     def on_list_button(self, _widget, event):
         if event.type != Gdk.EventType.BUTTON_RELEASE or event.button != 1:
             return False
-        row = self.listbox.get_row_at_y(int(event.y + self._list_offset()))
+        # GtkListBox 的 button-release-event 坐标已经是列表内容坐标（已含滚动偏移），
+        # 不能再叠加 vadjustment，否则列表滚动后点击会命中偏移了滚动距离的另一行。
+        row = self.listbox.get_row_at_y(int(event.y))
         it = getattr(row, "item", None) if row is not None else None
         if it is not None:
             self.copy_item(it)
             return True
         return False
-
-    def _list_offset(self):
-        try:
-            return self.scrolled.get_vadjustment().get_value()
-        except Exception:
-            return 0.0
 
     def on_focus_in(self, *_args):
         self.was_active = True

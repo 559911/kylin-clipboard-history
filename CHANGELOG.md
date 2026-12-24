@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.0.1 (2026-12-24)
+
+- 修复：列表滚动后点击历史条目，复制/粘贴出来的不是点击的那一条（而是按滚动距离向下偏移的其它记录）。
+  原因：`GtkListBox` 的 `button-release-event` 中 `event.y` 已经是列表内容坐标（自带滚动偏移），
+  旧代码又叠加了一次垂直滚动值 `vadjustment`，造成命中行被滚动距离二次偏移；滚动越远错位越多。
+  现直接使用 `self.listbox.get_row_at_y(int(event.y))`，并移除多余的 `_list_offset()` 辅助函数。
+
 ## v1.0.0 (2026-12-24)
 
 首个公开版本，面向银河麒麟 V10 SP1（UKUI Wayland + XWayland）：
