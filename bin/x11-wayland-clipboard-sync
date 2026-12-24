@@ -1,0 +1,388 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""X11 <-> Wayland 剪贴板双向镜像（防回环）。
+
+麒麟 V10 Wayland 会话下：
+  * kylin-screenshot 等 Qt5/X11 程序把图片写到 X11 CLIPBOARD，
+    XWayland 的 X11->Wayland 镜像对图片偶发失败；
+  * 反向，Wayland 侧的图片经 XWayland 镜像到 X11 后，X11 应用
+    （WPS、部分浏览器等）往往读不出内容。
+
+本服务在两侧各维持一份真实可读的副本：
+  - 监听 Wayland 剪贴板变化（wl-paste --watch）；
+  - 监听 X11 CLIPBOARD owner-change；
+  - 以图片内容 sha256 去重，缺失/不可读的一侧由本服务补齐；
+  - 自己设置的 X11 副本通过 owner 窗口识别，避免自触发回环。
+"""
+
+import os
+import sys
+import time
+import ctypes
+import hashlib
+import subprocess
+import fcntl
+import signal
+
+os.umask(0o077)
+os.environ["GDK_BACKEND"] = "x11"
+sys.path.insert(0, "/usr/lib/python3/dist-packages")
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Gio
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".local", "share", "clipboard-history")
+LOG_PATH = os.path.join(BASE, "x11-sync.log")
+LOCK_PATH = os.path.join(BASE, "x11-sync.lock")
+
+
+def _resolve_cmd(name, env_var=None):
+    if env_var:
+        v = os.environ.get(env_var)
+        if v:
+            return v
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    for base in (os.path.join(HOME, ".local", "bin"), "/usr/bin", "/usr/local/bin"):
+        p = os.path.join(base, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return os.path.join(HOME, ".local", "bin", name)
+
+
+WL_COPY = _resolve_cmd("wl-copy", "CLIPBOARD_HISTORY_WL_COPY")
+WL_PASTE = _resolve_cmd("wl-paste", "CLIPBOARD_HISTORY_WL_PASTE")
+
+MAX_IMAGE_BYTES = 32 * 1024 * 1024
+MAX_LOG_BYTES = 512 * 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+busy = False
+self_x11_hash = None      # 本服务当前在 X11 侧提供的图片 hash
+last_wl_hash = None       # 最近一次见到的 Wayland 图片 hash
+_watch_proc = None
+_guard_source = None
+_clip = None
+_self_owner_xid = 0       # 本服务 set_image 后的 X11 CLIPBOARD owner 窗口 ID
+
+
+def log(msg):
+    try:
+        os.makedirs(BASE, mode=0o700, exist_ok=True)
+        try:
+            if os.path.getsize(LOG_PATH) > MAX_LOG_BYTES:
+                os.replace(LOG_PATH, LOG_PATH + ".old")
+                try:
+                    os.chmod(LOG_PATH + ".old", 0o600)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.chmod(LOG_PATH, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def wayland_image(timeout=3):
+    """读取 Wayland 侧 image/png，返回 (bytes, hash)。"""
+    try:
+        p = subprocess.run(
+            [WL_PASTE, "--no-newline", "--type", "image/png"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+        )
+        if p.returncode == 0 and p.stdout.startswith(PNG_MAGIC):
+            return p.stdout, hashlib.sha256(p.stdout).hexdigest()
+    except Exception:
+        pass
+    return b"", None
+
+
+def wl_copy(data, mime):
+    """用 DEVNULL 避免后台进程继承 stderr 管道导致 communicate 卡死。"""
+    try:
+        p = subprocess.Popen(
+            [WL_COPY, "--type", mime],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            p.stdin.write(data)
+            p.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        return True
+    except Exception as exc:
+        log("wl-copy exception: %s" % exc)
+        return False
+
+
+def pixbuf_from_png(png):
+    loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+    loader.write(png)
+    loader.close()
+    return loader.get_pixbuf()
+
+
+def release_busy():
+    global busy, _guard_source
+    busy = False
+    if _guard_source is not None:
+        try:
+            GLib.source_remove(_guard_source)
+        except Exception:
+            pass
+        _guard_source = None
+
+
+def arm_guard():
+    global _guard_source
+    if _guard_source is not None:
+        GLib.source_remove(_guard_source)
+    _guard_source = GLib.timeout_add(4000, lambda: (release_busy(), False)[1])
+
+
+def ensure_both_sides(png, clip, source):
+    """确保 Wayland 与 X11 两侧都能读到这张图片。"""
+    global self_x11_hash, last_wl_hash, _self_owner_xid
+    digest = hashlib.sha256(png).hexdigest()
+    if len(png) > MAX_IMAGE_BYTES or not png.startswith(PNG_MAGIC):
+        return
+
+    wl_bytes, wl_hash = wayland_image()
+    if wl_hash != digest:
+        if wl_copy(png, "image/png"):
+            log("[%s] Wayland <- %s (%d bytes)" % (source, source, len(png)))
+    last_wl_hash = digest
+
+    # X11 侧：仅当图片内容与本服务已提供的不一致时才接管，避免与
+    # XWayland 镜像互相抢 owner 形成回环
+    if self_x11_hash != digest:
+        try:
+            pb = pixbuf_from_png(png)
+            clip.set_image(pb)
+            self_x11_hash = digest
+            _self_owner_xid = current_x11_owner()
+            log("[%s] X11 <- %s (%dx%d, owner=0x%x)" %
+                (source, source, pb.get_width(), pb.get_height(), _self_owner_xid))
+        except Exception as exc:
+            log("set_image exception: %s" % exc)
+
+
+def current_x11_owner():
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XGetSelectionOwner.restype = ctypes.c_ulong
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        d = x11.XOpenDisplay(None)
+        if not d:
+            return 0
+        sel = x11.XInternAtom(d, b"CLIPBOARD", 0)
+        owner = x11.XGetSelectionOwner(d, sel)
+        x11.XCloseDisplay(d)
+        return owner
+    except Exception:
+        return 0
+
+
+def owner_is_self():
+    return _self_owner_xid != 0 and current_x11_owner() == _self_owner_xid
+
+
+def on_x11_image(clip, pixbuf, _data):
+    global busy
+    if pixbuf is None:
+        release_busy()
+        return
+    try:
+        ok, png = pixbuf.save_to_bufferv("png", [], [])
+        if ok and png:
+            ensure_both_sides(png, clip, "X11")
+    except Exception as exc:
+        log("on_x11_image exception: %s" % exc)
+    release_busy()
+
+
+def on_x11_owner_change(clip, event):
+    global busy
+    # 本服务自己 set_image 引起的 owner-change，直接忽略
+    if owner_is_self():
+        return
+    if busy:
+        return
+    busy = True
+    arm_guard()
+    GLib.timeout_add(120, lambda: (clip.request_image(on_x11_image, None), False)[1])
+
+
+def _drain_pipe(fd):
+    """读空 wl-paste --watch 输出管道；不读会一直触发 IO_IN 导致主循环空转占满 CPU。"""
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+        except (BlockingIOError, InterruptedError):
+            break
+        except OSError:
+            break
+        if not chunk:
+            break
+
+
+def on_watch_line(_source, condition, clip):
+    """wl-paste --watch 触发：Wayland 剪贴板发生变化。"""
+    global busy
+    if condition & (GLib.IO_IN | GLib.IO_HUP):
+        _drain_pipe(_source)
+    if condition & GLib.IO_HUP:
+        # wl-paste --watch 意外退出（例如合成器重启）：1 秒后重建监听
+        GLib.timeout_add(1000, lambda: (start_wl_watch(clip), False)[1])
+        return False
+    if busy:
+        return True
+    busy = True
+    arm_guard()
+    GLib.timeout_add(100, lambda: (handle_wayland_change(clip), False)[1])
+    return True
+
+
+def handle_wayland_change(clip):
+    global busy, last_wl_hash
+    try:
+        png, digest = wayland_image()
+        if png and digest != last_wl_hash:
+            ensure_both_sides(png, clip, "Wayland")
+        elif not png:
+            last_wl_hash = None
+    except Exception as exc:
+        log("handle_wayland_change exception: %s" % exc)
+    release_busy()
+
+
+def start_wl_watch(clip):
+    global _watch_proc
+    old = _watch_proc
+    if old is not None:
+        try:
+            if old.poll() is None:
+                old.terminate()
+                try:
+                    old.wait(timeout=0.3)
+                except Exception:
+                    try:
+                        old.kill()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            if old.stdout is not None:
+                old.stdout.close()
+        except Exception:
+            pass
+    try:
+        proc = subprocess.Popen(
+            [WL_PASTE, "--watch", "echo", "CHANGED"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        _watch_proc = proc
+        fd = proc.stdout.fileno()
+        try:
+            os.set_blocking(fd, False)
+        except Exception:
+            pass
+        GLib.io_add_watch(fd, GLib.PRIORITY_DEFAULT,
+                          GLib.IO_IN | GLib.IO_HUP, on_watch_line, clip)
+    except Exception as exc:
+        _watch_proc = None
+        log("wl-paste watch exception: %s" % exc)
+        GLib.timeout_add(2000, lambda: (start_wl_watch(clip), False)[1])
+
+
+def main():
+    os.makedirs(BASE, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(BASE, 0o700)
+    except OSError:
+        pass
+    lock = open(LOCK_PATH, "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("another instance is running, exit")
+        return 0
+    try:
+        os.chmod(LOCK_PATH, 0o600)
+        lock.seek(0)
+        lock.truncate()
+        lock.write(str(os.getpid()))
+        lock.flush()
+    except OSError:
+        pass
+    for lp in (LOG_PATH, LOG_PATH + ".old"):
+        try:
+            os.chmod(lp, 0o600)
+        except OSError:
+            pass
+    if not os.path.exists(WL_COPY):
+        log("wl-copy not found: %s" % WL_COPY)
+        return 1
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "RequestName",
+            GLib.Variant("(su)", ("com.kylin.X11WaylandClipboardSync", 0)),
+            None, Gio.DBusCallFlags.NONE, 2000, None,
+        )
+    except Exception as exc:
+        log("dbus request name failed: %s" % exc)
+
+    global _clip
+    os.environ["GDK_BACKEND"] = "x11"
+    Gtk.init([])
+    _clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    _clip.connect("owner-change", on_x11_owner_change)
+    start_wl_watch(_clip)
+
+    def on_term(*_args):
+        p = _watch_proc
+        if p is not None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        os._exit(0)
+
+    try:
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, on_term)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, on_term)
+    except Exception:
+        pass
+
+    log("X11<->Wayland clipboard mirror started (display=%s)" % os.environ.get("DISPLAY"))
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

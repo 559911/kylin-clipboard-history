@@ -1,0 +1,2981 @@
+#!/usr/bin/python3 -S
+# -*- coding: utf-8 -*-
+"""剪贴板历史选择面板（GTK3）。自动跟随 UKUI 深浅主题、主题色与系统字体。"""
+
+import os
+import sys
+import time
+import fcntl
+import signal
+import socket
+
+os.umask(0o077)
+
+HOME = os.path.expanduser("~")
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE = os.path.join(HOME, ".local", "share", "clipboard-history")
+DB_PATH = os.path.join(BASE, "history.db")
+LOCK_PATH = os.path.join(BASE, "picker.lock")
+SOCK_PATH = os.path.join(BASE, "picker.sock")
+RESIDENT_LOCK_PATH = os.path.join(BASE, "picker-resident.lock")
+
+
+def _which(name):
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def _resolve_cmd(name, env_var=None):
+    """定位外部命令：环境变量 > PATH > ~/.local/bin > /usr/bin > /usr/local/bin。"""
+    if env_var:
+        v = os.environ.get(env_var)
+        if v:
+            return v
+    found = _which(name)
+    if found:
+        return found
+    for base in (os.path.join(HOME, ".local", "bin"), "/usr/bin", "/usr/local/bin"):
+        p = os.path.join(base, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return os.path.join(HOME, ".local", "bin", name)
+
+
+def _resolve_local(name, env_var=None):
+    """优先定位与本脚本同目录的配套脚本（安装目录或仓库目录均可）。"""
+    if env_var:
+        v = os.environ.get(env_var)
+        if v:
+            return v
+    for base in (SCRIPT_DIR, os.path.join(HOME, ".local", "bin")):
+        p = os.path.join(base, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return _which(name) or os.path.join(HOME, ".local", "bin", name)
+
+
+PYTHON_BIN = os.environ.get("CLIPBOARD_HISTORY_PYTHON") or (
+    "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+)
+XDOTOOL = _resolve_cmd("xdotool", "CLIPBOARD_HISTORY_XDOTOOL")
+WL_COPY = _resolve_cmd("wl-copy", "CLIPBOARD_HISTORY_WL_COPY")
+WL_PASTE = _resolve_cmd("wl-paste", "CLIPBOARD_HISTORY_WL_PASTE")
+NOTIFY_SEND = _resolve_cmd("notify-send", "CLIPBOARD_HISTORY_NOTIFY_SEND")
+MAX_SHOW = 500  # 与后台 daemon 的 MAX_ITEMS 保持一致，面板可显示/搜索全部历史
+PAGE_STEP = 8
+RENDER_CHUNK = 20          # 首屏/增量渲染行数，避免历史多时一次性创建几百行控件
+ROW_POOL_MAX = 64          # 重建列表时复用的行控件上限，超出部分释放
+TEXT_PREVIEW_CHARS = 4000  # 列表只加载文本前 N 字符，复制时再按 id 读取完整内容
+THUMB_W, THUMB_H = 132, 48  # 历史图片缩略图尺寸
+THUMB_DIR = os.path.join(BASE, "thumbs")  # 缩略图磁盘缓存，避免每次打开/搜索反复解码原图
+SEARCH_DEBOUNCE_MS = 60    # 输入搜索防抖
+FOCUS_OUT_GRACE_MS = 40    # 失焦后关闭的宽限时间
+RELEASE_CACHE_MS = 20000   # 隐藏后释放列表控件与缩略图缓存的延迟
+UNDO_MS = 15000            # 删除单条后底部撤销条的保留时间
+WIN_W, WIN_H = 620, 486    # 逻辑窗口尺寸（与 set_default_size 一致）
+COPY_WAIT = 0.8            # 等待 wl-copy 接管剪贴板的最长时间（秒）
+FILE_AUTOPASTE_MAX = 20 * 1024 * 1024  # 单个文件超过 20MB 时不自动粘贴，仅复制到剪贴板
+AUTOPASTE_BIN = _resolve_local("clipboard-history-autopaste", "CLIPBOARD_HISTORY_AUTOPASTE")
+DAEMON_BIN = _resolve_local("clipboard-history-daemon", "CLIPBOARD_HISTORY_DAEMON")
+CLIP_OWNER_BIN = _resolve_local("clipboard-history-clip-owner", "CLIPBOARD_HISTORY_CLIP_OWNER")
+
+
+def _send_socket_command(cmd, timeout=0.25):
+    """向常驻面板发送一行指令；成功返回 True。"""
+    s = None
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(SOCK_PATH)
+        s.sendall(cmd.encode("utf-8") + b"\n")
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        return True
+    except Exception:
+        return False
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _spawn_resident():
+    """冷启动时派生常驻面板进程（后台、脱离终端）。"""
+    try:
+        import subprocess
+        return subprocess.Popen(
+            [PYTHON_BIN, "-S", os.path.abspath(__file__), "--resident"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    except Exception:
+        return None
+
+
+def _client_toggle_early():
+    """Win+V 轻量入口：在导入 gi/GTK 前完成，只与常驻面板通信。
+
+    返回 0 表示已交给常驻面板处理（本进程立即退出）；
+    返回 None 表示常驻面板无法启动，调用方回退到旧的前台 UI 模式。
+    """
+    if _send_socket_command("toggle"):
+        return 0
+    if _spawn_resident() is None:
+        return None
+    deadline = time.time() + 3.5
+    while time.time() < deadline:
+        if _send_socket_command("show", timeout=0.2):
+            return 0
+        time.sleep(0.02)
+    return None
+
+
+# 主脚本必须在加载 gi/GTK 之前处理 Win+V：
+# 常驻面板已就绪时，一次按键只是一次本地 socket 写入（约 100ms 内退出），
+# 不再重复加载 Python GTK 模块与构建整个界面。
+if __name__ == "__main__" and "--resident" not in sys.argv[1:]:
+    _rc = _client_toggle_early()
+    if _rc is not None:
+        os._exit(_rc)
+
+# 重量级 stdlib 放到切换快速路径之后导入，缩短“再按一次关闭”的耗时
+import gc
+import sqlite3
+import subprocess
+import threading
+import select
+import struct
+import tempfile
+from string import Template
+
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+import clipboard_history_db as hdb
+
+
+# 以 python3 -S 启动可跳过 site/sitecustomize（本机约省 90ms 启动耗时），
+# 因此需要手动把 PyGObject(gi) 所在目录补进模块搜索路径。
+_DIST_PACKAGES = "/usr/lib/python3/dist-packages"
+if _DIST_PACKAGES not in sys.path:
+    sys.path.insert(0, _DIST_PACKAGES)
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, Gdk, Gio, GdkPixbuf, GLib, Pango
+
+CSS_TEMPLATE = Template("""
+* {
+    font-family: $font_family;
+    -gtk-icon-style: symbolic;
+}
+window.picker {
+    background-color: transparent;
+}
+window.picker.solid {
+    background-color: $card_bg;
+}
+.card {
+    background-color: $card_bg;
+    border: 1px solid $border;
+    border-radius: 16px;
+}
+.header {
+    padding: 18px 20px 14px 20px;
+}
+.title {
+    font-size: ${f_title}pt;
+    font-weight: bold;
+    color: $title;
+}
+.count {
+    font-size: ${f_small}pt;
+    color: $count;
+}
+button.clear-btn, button.pin-btn {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+    padding: 3px 8px;
+    min-height: 0;
+    min-width: 0;
+    color: $count;
+    font-size: ${f_small}pt;
+}
+button.clear-btn:hover {
+    background-color: $hover_bg;
+    border-color: $border;
+    color: $danger;
+}
+button.pin-btn:hover {
+    background-color: $hover_bg;
+    border-color: $border;
+    color: $accent;
+}
+button.clear-btn:active {
+    background-color: $selected_bg;
+    border-color: $selected_border;
+    color: $danger;
+}
+button.pin-btn:active {
+    background-color: $selected_bg;
+    border-color: $selected_border;
+    color: $accent;
+}
+button.clear-btn:disabled, button.pin-btn:disabled {
+    background-color: transparent;
+    border-color: transparent;
+    color: $placeholder;
+}
+button.clear-btn label, button.clear-btn image,
+button.pin-btn label, button.pin-btn image {
+    color: inherit;
+}
+button.filter-btn {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+    padding: 2px 11px;
+    min-height: 0;
+    min-width: 0;
+    color: $count;
+    font-size: ${f_small}pt;
+    outline: none;
+}
+button.filter-btn label {
+    color: inherit;
+}
+button.filter-btn:hover {
+    background-color: $hover_bg;
+    border-color: $border;
+    color: $title;
+}
+button.filter-btn.active {
+    background-color: $selected_bg;
+    border-color: $selected_border;
+    color: $accent;
+    font-weight: bold;
+}
+.filters {
+    margin-top: -2px;
+}
+image.title-icon {
+    color: $accent;
+}
+entry.search {
+    background-color: $entry_bg;
+    background-image: none;
+    border: 1px solid $entry_border;
+    border-radius: 10px;
+    padding: 8px 12px;
+    min-height: 26px;
+    font-size: ${f_entry}pt;
+    color: $entry_text;
+    caret-color: $accent;
+    box-shadow: none;
+    outline: none;
+}
+entry.search:focus {
+    background-color: $entry_focus_bg;
+    border-color: $accent;
+}
+entry.search image {
+    color: $icon;
+}
+entry.search selection {
+    background-color: $accent;
+    color: #ffffff;
+}
+entry.search placeholder {
+    color: $placeholder;
+}
+.divider {
+    background-color: $divider;
+    min-height: 1px;
+}
+list.history {
+    background-color: transparent;
+}
+row.item {
+    padding: 10px 12px;
+    margin: 3px 10px;
+    border-radius: 10px;
+    border: 1px solid transparent;
+}
+row.item:hover {
+    background-color: $hover_bg;
+}
+row.item:selected {
+    background-color: $selected_bg;
+    border-color: $selected_border;
+}
+row.empty-row, row.empty-row:hover {
+    background-color: transparent;
+    padding: 0;
+    margin: 0;
+}
+label.badge {
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0;
+    border-radius: 8px;
+    background-color: $badge_bg;
+    color: $badge_text;
+    font-size: ${f_key}pt;
+    font-weight: bold;
+}
+row.item:selected label.badge {
+    background-color: $badge_sel_bg;
+    color: $badge_sel_text;
+}
+label.preview {
+    font-size: ${f_preview}pt;
+    color: $preview;
+}
+row.item:selected label.preview {
+    color: $selected_preview;
+}
+label.meta {
+    font-size: ${f_small}pt;
+    color: $meta;
+}
+row.item:selected label.meta {
+    color: $selected_meta;
+}
+label.empty-title {
+    font-size: ${f_empty_title}pt;
+    font-weight: bold;
+    color: $empty_title;
+}
+label.empty-sub {
+    font-size: ${f_small}pt;
+    color: $empty_sub;
+}
+image.empty-icon {
+    color: $icon;
+}
+.undo-bar {
+    padding: 6px 12px;
+    background-color: $badge_bg;
+    border-top: 1px solid $divider;
+}
+label.undo-text {
+    font-size: ${f_small}pt;
+    color: $preview;
+}
+button.undo-btn {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid $border;
+    border-radius: 7px;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+    padding: 2px 10px;
+    min-height: 0;
+    min-width: 0;
+    color: $accent;
+    font-size: ${f_small}pt;
+    font-weight: bold;
+    outline: none;
+}
+button.undo-btn label {
+    color: inherit;
+}
+button.undo-btn:hover {
+    background-color: $selected_bg;
+    border-color: $selected_border;
+}
+button.undo-btn:active {
+    background-color: $selected_bg;
+    border-color: $accent;
+}
+.footer {
+    padding: 10px 14px 12px 14px;
+    border-top: 1px solid $divider;
+}
+label.key {
+    font-size: ${f_key}pt;
+    font-weight: bold;
+    color: $key_text;
+    background-color: $key_bg;
+    border: 1px solid $key_border;
+    border-radius: 6px;
+    padding: 2px 7px;
+    min-height: 15px;
+}
+label.hint {
+    font-size: ${f_key}pt;
+    color: $hint;
+}
+scrolledwindow {
+    border: none;
+    background-color: transparent;
+}
+scrolledwindow undershoot, scrolledwindow overshoot {
+    background: none;
+}
+scrollbar {
+    background: transparent;
+    border: none;
+}
+scrollbar slider {
+    min-width: 6px;
+    min-height: 6px;
+    border-radius: 3px;
+    border: none;
+    background-color: $scroll_slider;
+}
+scrollbar slider:hover {
+    background-color: $scroll_hover;
+}
+""")
+
+
+# ---------- 颜色工具 ----------
+def _hex_to_rgb(h):
+    h = h.strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _rgb_to_hex(rgb):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, int(round(v)))) for v in rgb)
+
+
+def mix(c1, c2, t):
+    """c1 占 t 比例、c2 占 1-t 比例混合。"""
+    a = _hex_to_rgb(c1)
+    b = _hex_to_rgb(c2)
+    return _rgb_to_hex([a[i] * t + b[i] * (1 - t) for i in range(3)])
+
+
+def lighten(c, t):
+    """向白色方向提亮 t（0~1）。"""
+    return mix("#ffffff", c, t)
+
+
+def is_valid_hex(s):
+    try:
+        s = s.strip().lstrip("#")
+        return len(s) in (3, 6) and all(ch in "0123456789abcdefABCDEF" for ch in s)
+    except Exception:
+        return False
+
+
+# ---------- 数据 ----------
+def connect(readonly=True):
+    if readonly:
+        con = sqlite3.connect("file:%s?mode=ro" % DB_PATH, uri=True, timeout=2.0)
+    else:
+        con = sqlite3.connect(DB_PATH, timeout=3.0)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=3000")
+    return con
+
+
+def _db_retry(fn, default=None):
+    """执行数据库操作；遇到损坏类错误时自愈（隔离损坏库并从快照恢复）后重试一次。"""
+    try:
+        return fn()
+    except sqlite3.Error as exc:
+        if not hdb.is_corrupt_error(exc):
+            return default
+        try:
+            hdb.recover_db(BASE, reason="面板访问历史数据库时发现损坏：%s" % exc)
+        except Exception:
+            return default
+        try:
+            return fn()
+        except sqlite3.Error:
+            return default
+
+
+_snap_state_lock = threading.Lock()
+_snap_requested = False
+_snap_worker_running = False
+
+
+def _snapshot_worker_loop():
+    """后台合并连续快照请求：每次刷新最新状态，无新请求即退出线程。"""
+    global _snap_requested, _snap_worker_running
+    while True:
+        with _snap_state_lock:
+            _snap_requested = False
+        try:
+            hdb.maybe_snapshot(BASE, force=True)
+        except Exception:
+            pass
+        with _snap_state_lock:
+            if not _snap_requested:
+                _snap_worker_running = False
+                return
+
+
+def _snapshot_after_write():
+    """删除/置顶/清空/撤销等写操作成功后，在后台线程刷新快照，避免大库复制阻塞界面。"""
+    global _snap_requested, _snap_worker_running
+    with _snap_state_lock:
+        _snap_requested = True
+        if _snap_worker_running:
+            return
+        _snap_worker_running = True
+    try:
+        threading.Thread(target=_snapshot_worker_loop, name="kch-snapshot", daemon=True).start()
+    except Exception:
+        with _snap_state_lock:
+            _snap_worker_running = False
+        try:
+            hdb.maybe_snapshot(BASE, force=True)
+        except Exception:
+            pass
+
+
+def load_items(tokens=None, kind=None, pinned=None):
+    """载入历史列表；筛选与搜索下推 SQLite，完整匹配长文本与文件路径。
+
+    tokens 为小写关键词列表（AND 匹配，任意关键词命中内容或 payload 即可），
+    kind 为 all/text/image/files，pinned 为 None/True/False。
+    """
+    if not os.path.exists(DB_PATH):
+        return []
+    tokens = [str(t).lower() for t in (tokens or []) if t]
+
+    def _load():
+        clauses = []
+        params = []
+        k = kind or "all"
+        if k == "image":
+            clauses.append("COALESCE(kind,'text')='image'")
+        elif k == "files":
+            clauses.append("COALESCE(kind,'text')='files'")
+        elif k == "text":
+            clauses.append("COALESCE(kind,'text') NOT IN ('image','files')")
+        if pinned is not None:
+            clauses.append("COALESCE(pinned,0)=?")
+            params.append(1 if pinned else 0)
+        for tok in tokens:
+            clauses.append(
+                "(instr(lower(content), ?) > 0 OR instr(lower(COALESCE(payload,'')), ?) > 0)"
+            )
+            params.extend([tok, tok])
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        con = connect(True)
+        try:
+            rows = con.execute(
+                "SELECT id, hash, CASE WHEN length(content) > ? THEN substr(content, 1, ?) || '…' "
+                "ELSE content END AS content, used_at, use_count, kind, payload, mime, "
+                "CASE WHEN html IS NOT NULL AND length(html) > 0 THEN 1 ELSE 0 END AS rich, "
+                "COALESCE(pinned, 0) AS pinned "
+                "FROM history" + where +
+                " ORDER BY COALESCE(pinned, 0) DESC, used_at DESC, id DESC LIMIT ?",
+                [TEXT_PREVIEW_CHARS, TEXT_PREVIEW_CHARS] + params + [MAX_SHOW]
+            ).fetchall()
+        finally:
+            con.close()
+        return [dict(r) for r in rows]
+
+    return _db_retry(_load, []) or []
+
+
+def load_text_and_html(item_id):
+    """复制时读取完整纯文本与富文本 HTML 原文，避免列表阶段把大字段都载入内存。"""
+    def _load():
+        con = connect(True)
+        try:
+            row = con.execute(
+                "SELECT content, html FROM history WHERE id=?", (item_id,)
+            ).fetchone()
+        finally:
+            con.close()
+        if row is None:
+            return None, None
+        return row["content"], row["html"]
+
+    return _db_retry(_load, (None, None)) or (None, None)
+
+
+def load_full_item(item_id):
+    """按 id 读取完整历史行（删除前保存，用于撤销恢复）。"""
+    def _load():
+        con = connect(True)
+        try:
+            row = con.execute("SELECT * FROM history WHERE id=?", (item_id,)).fetchone()
+        finally:
+            con.close()
+        return dict(row) if row is not None else None
+
+    return _db_retry(_load, None)
+
+
+def restore_item(item):
+    """撤销删除：按原字段恢复历史行；若同内容已被重新复制则合并到现有行。"""
+    if not item:
+        return False
+
+    def _do():
+        con = connect(False)
+        try:
+            con.execute(
+                "INSERT INTO history(id, hash, content, created_at, used_at, use_count, pinned, "
+                "kind, payload, mime, html) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(hash) DO UPDATE SET content=excluded.content, "
+                "created_at=excluded.created_at, used_at=excluded.used_at, "
+                "use_count=excluded.use_count, pinned=excluded.pinned, kind=excluded.kind, "
+                "payload=excluded.payload, mime=excluded.mime, html=excluded.html",
+                (item.get("id"), item.get("hash"), item.get("content"), item.get("created_at"),
+                 item.get("used_at"), item.get("use_count", 1), item.get("pinned", 0),
+                 item.get("kind") or "text", item.get("payload"), item.get("mime"),
+                 item.get("html")),
+            )
+            con.commit()
+        finally:
+            con.close()
+        return True
+
+    return bool(_db_retry(_do, False))
+
+
+MAX_CLIP_TOTAL = 4 * 1024 * 1024  # 与 clipboard-history-clip-owner 的载荷上限保持一致
+
+
+def _clip_frame(pairs):
+    """把 [(mime, bytes), ...] 编码为多格式持有者使用的 KCO1 二进制帧。"""
+    try:
+        if not pairs or len(pairs) > 16:
+            return None
+        out = bytearray(b"KCO1")
+        out.append(len(pairs))
+        total = 0
+        for mime, data in pairs:
+            mb = mime.encode("ascii") if isinstance(mime, str) else bytes(mime)
+            if not (1 <= len(mb) <= 128) or not isinstance(data, (bytes, bytearray)):
+                return None
+            data = bytes(data)
+            total += len(data)
+            if total > MAX_CLIP_TOTAL:
+                return None
+            out += struct.pack(">H", len(mb))
+            out += mb
+            out += struct.pack(">I", len(data))
+            out += data
+        return bytes(out)
+    except Exception:
+        return None
+
+
+def _clip_file_payloads(payload):
+    """由 text/uri-list 生成文件剪贴板的多个目标格式。
+
+    同时提供：
+      text/uri-list                   标准文件列表（file:// URI，CRLF 分隔）
+      x-special/gnome-copied-files    GNOME/GTK 文件管理器约定（首行 copy）
+      纯文本本地路径（UTF8_STRING / text/plain）供文本输入框粘贴路径
+    """
+    uris = []
+    paths = []
+    try:
+        from urllib.parse import unquote, urlparse
+    except Exception:
+        unquote = urlparse = None
+    for line in (payload or "").replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        uris.append(line)
+        path = line
+        if unquote is not None:
+            try:
+                u = urlparse(line)
+                if u.scheme == "file":
+                    path = unquote(u.path)
+            except Exception:
+                path = line
+        paths.append(path.replace("\r", " ").replace("\n", " "))
+    if not uris:
+        return []
+    uri_bytes = ("\r\n".join(uris) + "\r\n").encode("utf-8")
+    gnome_bytes = ("copy\n" + "\n".join(uris) + "\n").encode("utf-8")
+    plain_bytes = "\n".join(paths).encode("utf-8")
+    return [
+        ("text/uri-list", uri_bytes),
+        ("x-special/gnome-copied-files", gnome_bytes),
+        ("UTF8_STRING", plain_bytes),
+        ("text/plain;charset=utf-8", plain_bytes),
+        ("text/plain", plain_bytes),
+    ]
+
+
+def _clip_rich_payloads(text, html):
+    """富文本条目写回剪贴板的目标格式：纯文本放前便于默认读取，同时保留 HTML 原格式。"""
+    tb = (text or "").encode("utf-8")
+    hb = (html or "").encode("utf-8")
+    if not hb:
+        return []
+    return [
+        ("text/plain;charset=utf-8", tb),
+        ("UTF8_STRING", tb),
+        ("text/plain", tb),
+        ("text/html", hb),
+    ]
+
+
+def thumb_path_for(image_path):
+    base = os.path.splitext(os.path.basename(image_path))[0]
+    return os.path.join(THUMB_DIR, base + ".png")
+
+
+def _secure_dir(path):
+    """数据目录仅当前用户可进入（0700）。"""
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def save_thumb_from_source(image_path):
+    """后台线程调用：从原图生成缩略图缓存文件，返回缓存路径或 None。
+
+    只操作文件系统与独立的 GdkPixbuf 对象，不触碰任何 GTK 控件。
+    """
+    if not image_path:
+        return None
+    tp = thumb_path_for(image_path)
+    try:
+        if os.path.isfile(tp) and os.path.getsize(tp) > 0:
+            return tp
+    except OSError:
+        pass
+    tmp = None
+    try:
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(image_path, THUMB_W, THUMB_H, True)
+        _secure_dir(THUMB_DIR)
+        tmp = "%s.tmp.%d.%d" % (tp, os.getpid(), threading.get_ident())
+        pb.savev(tmp, "png", [], [])
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, tp)
+        try:
+            hdb.enforce_thumb_cache_limit(BASE)
+        except Exception:
+            pass
+        return tp
+    except Exception:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        return None
+
+
+def load_thumb(image_path):
+    """读取磁盘缩略图缓存（0600）；缺失时返回 None，由后台线程异步生成。"""
+    if not image_path:
+        return None
+    tp = thumb_path_for(image_path)
+    try:
+        if os.path.isfile(tp) and os.path.getsize(tp) > 0:
+            pb = GdkPixbuf.Pixbuf.new_from_file(tp)
+            try:
+                os.utime(tp, None)  # 刷新访问时间，供总量上限按最久未访问淘汰
+            except OSError:
+                pass
+            return pb
+    except Exception:
+        pass
+    return None
+
+
+def _remove_under(root_dir, path):
+    """只允许删除 root_dir 目录内的文件，避免历史记录中异常 payload 路径误删其它文件。"""
+    try:
+        root = os.path.realpath(root_dir)
+        target = os.path.realpath(path)
+        if target.startswith(root + os.sep) and (os.path.isfile(target) or os.path.islink(target)):
+            os.remove(target)
+    except OSError:
+        pass
+
+
+def _remove_image_files(image_path):
+    if not image_path or not os.path.isabs(image_path):
+        return
+    _remove_under(os.path.join(BASE, "images"), image_path)
+    _remove_under(THUMB_DIR, thumb_path_for(image_path))
+
+
+def _payload_in_use(payload):
+    """删除图片文件前确认没有并发写入的新记录仍引用同一文件；查询失败时保守保留。"""
+    if not payload:
+        return True
+
+    def _query():
+        con = connect(True)
+        try:
+            row = con.execute(
+                "SELECT 1 FROM history WHERE payload=? LIMIT 1", (payload,)
+            ).fetchone()
+        finally:
+            con.close()
+        return row is not None
+
+    return _db_retry(_query, True)
+
+
+def delete_item(item_id, keep_files=False):
+    """删除单条历史；keep_files=True 时暂不删除图片文件（供撤销恢复保留）。"""
+    def _do():
+        con = connect(False)
+        try:
+            row = con.execute(
+                "SELECT kind, payload FROM history WHERE id=?", (item_id,)
+            ).fetchone()
+            cur = con.execute("DELETE FROM history WHERE id=?", (item_id,))
+            count = cur.rowcount
+            con.commit()
+        finally:
+            con.close()
+        return row, count
+
+    res = _db_retry(_do, None)
+    if res is None:
+        return False
+    row, count = res
+    if row is not None and count > 0:
+        _snapshot_after_write()
+        if not keep_files and row["kind"] == "image" and not _payload_in_use(row["payload"]):
+            _remove_image_files(row["payload"])
+    return count > 0
+
+
+def set_pinned(item_id, pinned):
+    """置顶 / 取消置顶；置顶记录不会被新记录提前淘汰。"""
+    def _do():
+        con = connect(False)
+        try:
+            cur = con.execute(
+                "UPDATE history SET pinned=? WHERE id=?",
+                (1 if pinned else 0, item_id),
+            )
+            count = cur.rowcount
+            con.commit()
+        finally:
+            con.close()
+        return count
+
+    count = _db_retry(_do, 0) or 0
+    if count > 0:
+        _snapshot_after_write()
+    return count > 0
+
+
+def clear_all():
+    """清空全部剪贴板历史：删除数据库记录，并清理对应的图片文件及缩略图缓存。"""
+    def _do():
+        con = connect(False)
+        try:
+            rows = con.execute(
+                "SELECT payload FROM history WHERE kind='image' AND payload IS NOT NULL"
+            ).fetchall()
+            ps = [r["payload"] for r in rows if r["payload"]]
+            con.execute("DELETE FROM history")
+            con.commit()
+            return ps
+        finally:
+            con.close()
+
+    payloads = _db_retry(_do, None)
+    if payloads is None:
+        return False
+    try:
+        # 清空全部时一并删除旧快照与已隔离损坏库，避免旧记录残留
+        hdb.reset_snapshots_after_clear(BASE)
+    except Exception:
+        _snapshot_after_write()
+    # 只删除已删除记录对应的文件；若期间后台又写入了同一图片的新记录则保留。
+    for payload in payloads:
+        if not _payload_in_use(payload):
+            _remove_image_files(payload)
+    return True
+
+
+def rel_time(ms):
+    now = time.time() * 1000
+    diff = max(0.0, (now - ms) / 1000.0)
+    if diff < 60:
+        return "刚刚"
+    if diff < 3600:
+        return "%d 分钟前" % int(diff // 60)
+    if diff < 86400:
+        return "%d 小时前" % int(diff // 3600)
+    lt = time.localtime(ms / 1000.0)
+    if diff < 172800:
+        return "昨天 %02d:%02d" % (lt.tm_hour, lt.tm_min)
+    if lt.tm_year == time.localtime().tm_year:
+        return "%02d-%02d %02d:%02d" % (lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min)
+    return "%04d-%02d-%02d" % (lt.tm_year, lt.tm_mon, lt.tm_mday)
+
+
+def preview_text(content):
+    s = content.strip()
+    if len(s) > 5000:
+        s = s[:5000] + "…"
+    return s
+
+
+_x11_focus_state = {}
+_X11_MOD_KEYSYMS = (0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe7, 0xffe8,
+                    0xffe9, 0xffea, 0xffeb, 0xffec)
+
+
+def _x11_display_state():
+    """懒加载 libX11 与输入焦点查询所需原型，缓存连接复用。"""
+    st = _x11_focus_state
+    lib = st.get("lib")
+    if lib is None:
+        import ctypes
+        lib = ctypes.CDLL("libX11.so.6")
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XGetInputFocus.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        lib.XStringToKeysym.restype = ctypes.c_ulong
+        lib.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        lib.XKeysymToKeycode.restype = ctypes.c_ubyte
+        lib.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        lib.XQueryKeymap.restype = ctypes.c_int
+        lib.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.XFlush.restype = ctypes.c_int
+        lib.XFlush.argtypes = [ctypes.c_void_p]
+        st["lib"] = lib
+        st["ctypes"] = ctypes
+    dpy = st.get("dpy")
+    if not dpy:
+        dpy = lib.XOpenDisplay(None)
+        if not dpy:
+            raise RuntimeError("XOpenDisplay failed")
+        st["dpy"] = dpy
+    return lib, dpy, st["ctypes"]
+
+
+def _x11_focus_xid():
+    """读取 X11 输入焦点窗口 ID（约 0.1ms）；无法获取时返回空串。"""
+    try:
+        lib, dpy, ctypes = _x11_display_state()
+        focus = ctypes.c_ulong(0)
+        revert = ctypes.c_int(0)
+        lib.XGetInputFocus(dpy, ctypes.byref(focus), ctypes.byref(revert))
+        v = int(focus.value)
+        return str(v) if v > 1 else ""
+    except Exception:
+        _x11_focus_state["dpy"] = None
+        return ""
+
+
+def _x11_inject_ctrl_v():
+    """直接用 libXtst XTest 发送 Ctrl+V，避免为每次粘贴派生 xdotool 进程。
+
+    存在按下的修饰键或 libXtst 不可用时返回 False，由调用方回退到 xdotool。
+    """
+    st = _x11_focus_state
+    try:
+        lib, dpy, ctypes = _x11_display_state()
+        xt = st.get("xtest")
+        if xt is None and not st.get("xtest_unavailable"):
+            xt = ctypes.CDLL("libXtst.so.6")
+            xt.XTestQueryExtension.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ]
+            xt.XTestQueryExtension.restype = ctypes.c_int
+            xt.XTestFakeKeyEvent.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong,
+            ]
+            xt.XTestFakeKeyEvent.restype = ctypes.c_int
+            ev = ctypes.c_int(0)
+            er = ctypes.c_int(0)
+            maj = ctypes.c_int(0)
+            mino = ctypes.c_int(0)
+            if not xt.XTestQueryExtension(
+                    dpy, ctypes.byref(ev), ctypes.byref(er),
+                    ctypes.byref(maj), ctypes.byref(mino)):
+                st["xtest_unavailable"] = True
+                return False
+            st["xtest"] = xt
+        if xt is None:
+            return False
+        keymap = ctypes.create_string_buffer(32)
+        lib.XQueryKeymap(dpy, keymap)
+        raw = keymap.raw
+        for ks in _X11_MOD_KEYSYMS:
+            kc = int(lib.XKeysymToKeycode(dpy, ks))
+            if kc and (raw[kc >> 3] & (1 << (kc & 7))):
+                return False
+        ctrl = st.get("kc_ctrl")
+        vk = st.get("kc_v")
+        if not ctrl or not vk:
+            ctrl = int(lib.XKeysymToKeycode(dpy, lib.XStringToKeysym(b"Control_L")))
+            vk = int(lib.XKeysymToKeycode(dpy, lib.XStringToKeysym(b"v")))
+            if not ctrl or not vk:
+                return False
+            st["kc_ctrl"] = ctrl
+            st["kc_v"] = vk
+        xt.XTestFakeKeyEvent(dpy, ctrl, 1, 0)
+        xt.XTestFakeKeyEvent(dpy, vk, 1, 0)
+        xt.XTestFakeKeyEvent(dpy, vk, 0, 0)
+        xt.XTestFakeKeyEvent(dpy, ctrl, 0, 0)
+        lib.XFlush(dpy)
+        return True
+    except Exception:
+        st["xtest"] = None
+        st["xtest_unavailable"] = True
+        return False
+
+
+def _copy_timeout(byte_count):
+    """按内容大小放宽 wl-copy 等待时间：小内容仍为 COPY_WAIT，大图片最多 +3 秒。"""
+    if byte_count <= 0:
+        return COPY_WAIT
+    return COPY_WAIT + min(3.0, byte_count / (8.0 * 1024 * 1024))
+
+
+def _center_in_workarea(area, win_w, win_h):
+    """在工作区逻辑坐标中计算窗口居中左上角；窗口大于工作区时贴左上角。"""
+    ax, ay, aw, ah = area
+    return (ax + max(0, (aw - win_w) // 2),
+            ay + max(0, (ah - win_h) // 2))
+
+
+def _digit_from_keyval(kv):
+    """主键盘/小键盘 1-9 映射为 1-9，其它键返回 0。"""
+    if Gdk.KEY_1 <= kv <= Gdk.KEY_9:
+        return kv - Gdk.KEY_0
+    if Gdk.KEY_KP_1 <= kv <= Gdk.KEY_KP_9:
+        return kv - Gdk.KEY_KP_1 + 1
+    return 0
+
+
+def _trim_heap():
+    """隐藏释放列表/缩略图缓存后回收 Python 与 glibc 堆内存（不支持时静默跳过）。"""
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        fn = getattr(libc, "malloc_trim", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_size_t]
+            fn.restype = ctypes.c_int
+            fn(0)
+    except Exception:
+        pass
+
+
+class Picker:
+    def __init__(self, resident=False):
+        self.resident = resident
+        self._visible = False
+        self._target_xid = ""
+        self.all_items = load_items()
+        self.shown = []
+        self.was_active = False
+        self._close_source = None
+        self._theme_source = None
+        self._search_source = None
+        self._autopaste_source = None
+        self._autopaste_state = None
+        self._release_source = None
+        self._undo_state = None
+        self._undo_source = None
+        self._built = 0
+        self._building = False
+        self._modal = None
+        self._thumb_cache = {}
+        self._thumb_pending = set()
+        self._thumb_failed = set()
+        self._thumb_widgets = {}
+        self._row_pool = []
+        self._render_gen = 0
+        self._filter = "all"
+        self.filter_btns = {}
+
+        self.style_settings = Gio.Settings.new("org.ukui.style")
+        self.gtk_settings = Gtk.Settings.get_default()
+
+        self.win = Gtk.Window()
+        self.win.get_style_context().add_class("picker")
+        self.win.set_title("剪贴板历史")
+        self.win.set_decorated(False)
+        self.win.set_resizable(False)
+        self.win.set_default_size(WIN_W, WIN_H)
+        self.win.set_position(Gtk.WindowPosition.CENTER)
+        self.win.set_skip_taskbar_hint(True)
+        self.win.set_skip_pager_hint(True)
+        self.win.set_keep_above(True)
+        self.win.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+
+        self.composited = False
+        try:
+            screen = Gdk.Screen.get_default()
+            self.composited = bool(screen.is_composited())
+            if self.composited:
+                visual = screen.get_rgba_visual()
+                if visual is not None:
+                    self.win.set_visual(visual)
+                    self.win.set_app_paintable(True)
+        except Exception:
+            self.composited = False
+
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), self.css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self.build_ui()
+        self.apply_theme()
+
+        if resident:
+            # 常驻模式：不映射窗口，但提前让子控件进入可见状态并实现窗口，
+            # 之后每次呼出只需 win.show()，省去首次遍历/构建开销。
+            try:
+                self.card.show_all()
+                self.win.realize()
+                self.undo_bar.hide()
+            except Exception:
+                pass
+        else:
+            pos = self._place_panel()
+            self.win.show_all()
+            self.undo_bar.hide()
+            self._reapply_panel_position(pos)
+            self._visible = True
+            self.entry.grab_focus()
+            self.win.present()
+            self._reapply_panel_position(pos)
+            self.entry.grab_focus()
+
+        for key in ("style-name", "theme-color", "widget-theme-name",
+                    "custom-highlight-color", "use-custom-highlight-color",
+                    "system-font", "system-font-size"):
+            try:
+                self.style_settings.connect("changed::" + key, self.on_theme_setting_changed)
+            except Exception:
+                pass
+        try:
+            self.gtk_settings.connect("notify::gtk-theme-name", self.on_theme_setting_changed)
+            self.gtk_settings.connect("notify::gtk-font-name", self.on_theme_setting_changed)
+        except Exception:
+            pass
+
+    # ---------- 常驻显隐控制 ----------
+    @staticmethod
+    def _capture_target_xid():
+        """记录呼出前面板外的焦点 X11/XWayland 窗口，供自动粘贴精确等待焦点回归。"""
+        return _x11_focus_xid()
+
+    def _panel_logical_size(self):
+        try:
+            w, h = self.win.get_size()
+            if w > 1 and h > 1:
+                return w, h
+        except Exception:
+            pass
+        return WIN_W, WIN_H
+
+    def _panel_target_position(self):
+        """鼠标指针所在显示器的工作区内居中，返回逻辑坐标；无法取得显示器信息时返回 None。"""
+        try:
+            display = Gdk.Display.get_default()
+            if display is None:
+                return None
+            monitor = None
+            px = py = None
+            try:
+                seat = display.get_default_seat()
+                pointer = seat.get_pointer() if seat is not None else None
+                if pointer is not None:
+                    _screen, px, py = pointer.get_position()
+            except Exception:
+                px = py = None
+            if px is not None and py is not None:
+                try:
+                    monitor = display.get_monitor_at_point(px, py)
+                except Exception:
+                    monitor = None
+                if monitor is None:
+                    try:
+                        screen = Gdk.Screen.get_default()
+                        if screen is not None:
+                            monitor = display.get_monitor(
+                                screen.get_monitor_at_point(px, py))
+                    except Exception:
+                        monitor = None
+            if monitor is None:
+                try:
+                    monitor = display.get_primary_monitor() or display.get_monitor(0)
+                except Exception:
+                    monitor = None
+            if monitor is None:
+                return None
+            area = None
+            try:
+                wa = monitor.get_workarea()
+                if wa is not None and wa.width > 0 and wa.height > 0:
+                    area = (wa.x, wa.y, wa.width, wa.height)
+            except Exception:
+                area = None
+            if area is None:
+                try:
+                    g = monitor.get_geometry()
+                    if g is not None and g.width > 0 and g.height > 0:
+                        area = (g.x, g.y, g.width, g.height)
+                except Exception:
+                    area = None
+            if area is None:
+                return None
+            w, h = self._panel_logical_size()
+            return _center_in_workarea(area, w, h)
+        except Exception:
+            return None
+
+    def _place_panel(self):
+        """将面板居中到鼠标所在显示器；取不到多屏信息时保持系统默认居中。"""
+        pos = self._panel_target_position()
+        if pos is None:
+            try:
+                self.win.set_position(Gtk.WindowPosition.CENTER)
+            except Exception:
+                pass
+            return None
+        try:
+            self.win.set_position(Gtk.WindowPosition.NONE)
+            self.win.move(pos[0], pos[1])
+            return pos
+        except Exception:
+            return None
+
+    def _reapply_panel_position(self, pos):
+        """窗口映射后再请求一次坐标，避免部分窗口管理器忽略展示前的 move。"""
+        if pos is None:
+            return
+        try:
+            self.win.move(pos[0], pos[1])
+        except Exception:
+            pass
+
+    def _cancel_autopaste(self):
+        src = getattr(self, "_autopaste_source", None)
+        self._autopaste_source = None
+        self._autopaste_state = None
+        if src is not None:
+            try:
+                GLib.source_remove(src)
+            except Exception:
+                pass
+
+    def _cancel_timers(self):
+        for attr in ("_close_source", "_search_source", "_release_source"):
+            src = getattr(self, attr, None)
+            if src is not None:
+                try:
+                    GLib.source_remove(src)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        self._cancel_autopaste()
+
+    def _xdotool_paste(self):
+        """libXtst 不可用或存在按下的修饰键时的兼容回退。"""
+        try:
+            subprocess.run(
+                [XDOTOOL, "key", "--clearmodifiers", "ctrl+v"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=2,
+            )
+        except Exception:
+            pass
+
+    def _start_autopaste(self, target_xid=""):
+        """常驻模式在面板内异步等待焦点回归并注入 Ctrl+V，不再派生 Python/xdotool 进程。"""
+        self._cancel_autopaste()
+        target = str(target_xid or "").strip()
+        if not target.isdigit() or target == "0":
+            target = ""
+        picker_xid = ""
+        try:
+            gdk_win = self.win.get_window()
+            if gdk_win is not None:
+                picker_xid = str(gdk_win.get_xid())
+        except Exception:
+            picker_xid = ""
+        now = time.monotonic()
+        self._autopaste_state = {
+            "target": target,
+            "picker": picker_xid,
+            "deadline": now + 0.55,
+            "next_check": now + 0.045,
+            "stable": 0,
+            "bad_tries": 0,
+            "phase": "focus" if target else "notarget",
+            "inject_at": 0.0,
+        }
+        self._autopaste_source = GLib.timeout_add(5, self._autopaste_tick)
+
+    def _autopaste_tick(self):
+        st = self._autopaste_state
+        if st is None:
+            self._autopaste_source = None
+            return False
+        now = time.monotonic()
+        target = st["target"]
+        picker_xid = st["picker"]
+
+        def finish(inject):
+            self._autopaste_source = None
+            self._autopaste_state = None
+            if inject and not _x11_inject_ctrl_v():
+                self._xdotool_paste()
+            return False
+
+        if st["phase"] == "inject_delay":
+            if now >= st["inject_at"]:
+                return finish(True)
+            return True
+
+        if target:
+            if now >= st["deadline"]:
+                cur = _x11_focus_xid()
+                if picker_xid and cur == picker_xid:
+                    return finish(False)
+                st["phase"] = "inject_delay"
+                st["inject_at"] = now + 0.020
+                return True
+            cur = _x11_focus_xid()
+            if cur == target:
+                st["stable"] += 1
+                if st["stable"] >= 2:
+                    st["phase"] = "inject_delay"
+                    st["inject_at"] = now + 0.010
+            else:
+                st["stable"] = 0
+            return True
+
+        if now < st["next_check"]:
+            return True
+        cur = _x11_focus_xid()
+        if not cur or cur == "0" or (picker_xid and cur == picker_xid):
+            st["bad_tries"] += 1
+            if st["bad_tries"] >= 10:
+                return finish(True)
+            st["next_check"] = now + 0.010
+            return True
+        return finish(True)
+
+    def show_panel(self):
+        if self._visible:
+            try:
+                self.win.present()
+                self.entry.grab_focus()
+            except Exception:
+                pass
+            return
+        self._target_xid = self._capture_target_xid()
+        self._cancel_timers()
+        try:
+            if self.entry.get_text():
+                self.entry.set_text("")
+        except Exception:
+            pass
+        # set_text 可能重新排入搜索防抖定时器，这里再次清除
+        self._cancel_timers()
+        # 记住上次类型筛选：不再在每次呼出时重置为“全部”
+        self._update_filter_buttons()
+        self._clear_undo(finalize=True)
+        self.all_items = load_items()
+        self.was_active = False
+        self._visible = True
+        self.rebuild()
+        pos = self._place_panel()
+        try:
+            self.win.show()
+            self._reapply_panel_position(pos)
+            self.win.present()
+            self._reapply_panel_position(pos)
+            self.entry.grab_focus()
+            self.scrolled.get_vadjustment().set_value(0.0)
+        except Exception:
+            pass
+
+    def hide_panel(self):
+        if not self._visible and not self.win.get_visible():
+            return
+        self._visible = False
+        self.was_active = False
+        self._cancel_timers()
+        self._clear_undo(finalize=True)
+        try:
+            self.win.hide()
+        except Exception:
+            pass
+        # 隐藏一段时间后释放列表控件、条目文本与缩略图缓存，降低常驻内存
+        if self._release_source is None:
+            try:
+                self._release_source = GLib.timeout_add(
+                    RELEASE_CACHE_MS, self._release_cached
+                )
+            except Exception:
+                self._release_source = None
+
+    def _release_cached(self):
+        self._release_source = None
+        if self._visible:
+            return False
+        self._render_gen += 1
+        try:
+            for child in self.listbox.get_children():
+                self.listbox.remove(child)
+        except Exception:
+            pass
+        self._built = 0
+        self._thumb_widgets.clear()
+        self._thumb_cache.clear()
+        self._thumb_failed.clear()
+        self._row_pool = []
+        self.all_items = []
+        self.shown = []
+        try:
+            self.count_label.set_text("")
+        except Exception:
+            pass
+        _trim_heap()
+        return False
+
+    def toggle_panel(self):
+        if self._visible:
+            self.hide_panel()
+        else:
+            self.show_panel()
+
+    # ---------- 界面构建 ----------
+    def build_ui(self):
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.get_style_context().add_class("card")
+        self.card = card
+        self.win.add(card)
+
+        # 头部：标题 + 计数 + 搜索框
+        header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        header.get_style_context().add_class("header")
+        card.pack_start(header, False, False, 0)
+
+        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_icon = Gtk.Image.new_from_icon_name("edit-paste-symbolic", Gtk.IconSize.MENU)
+        title_icon.set_pixel_size(20)
+        title_icon.get_style_context().add_class("title-icon")
+        title_icon.set_valign(Gtk.Align.CENTER)
+        row1.pack_start(title_icon, False, False, 0)
+        title = Gtk.Label(label="剪贴板历史")
+        title.get_style_context().add_class("title")
+        title.set_xalign(0.0)
+        row1.pack_start(title, False, False, 0)
+        self.count_label = Gtk.Label(label="")
+        self.count_label.get_style_context().add_class("count")
+        self.count_label.set_xalign(1.0)
+        self.count_label.set_hexpand(True)
+
+        self.clear_btn = Gtk.Button()
+        self.clear_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.clear_btn.set_valign(Gtk.Align.CENTER)
+        self.clear_btn.set_tooltip_text("清除全部剪贴板历史")
+        self.clear_btn.get_style_context().add_class("clear-btn")
+        btn_content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        btn_icon = Gtk.Image.new_from_icon_name("user-trash-symbolic", Gtk.IconSize.MENU)
+        btn_icon.set_pixel_size(15)
+        btn_label = Gtk.Label(label="清除全部")
+        btn_content.pack_start(btn_icon, False, False, 0)
+        btn_content.pack_start(btn_label, False, False, 0)
+        self.clear_btn.add(btn_content)
+        self.clear_btn.connect("clicked", self.on_clear_all)
+
+        self.pin_btn = Gtk.Button()
+        self.pin_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.pin_btn.set_valign(Gtk.Align.CENTER)
+        self.pin_btn.set_tooltip_text("置顶 / 取消置顶选中项（Ctrl+P）")
+        self.pin_btn.get_style_context().add_class("pin-btn")
+        pin_content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        pin_icon = Gtk.Image.new_from_icon_name("view-pin-symbolic", Gtk.IconSize.MENU)
+        pin_icon.set_pixel_size(15)
+        pin_label = Gtk.Label(label="置顶")
+        pin_content.pack_start(pin_icon, False, False, 0)
+        pin_content.pack_start(pin_label, False, False, 0)
+        self.pin_btn.add(pin_content)
+        self.pin_btn.connect("clicked", self.on_toggle_pin)
+
+        row1.pack_end(self.clear_btn, False, False, 0)
+        row1.pack_end(self.pin_btn, False, False, 0)
+        row1.pack_end(self.count_label, False, False, 0)
+        header.pack_start(row1, False, False, 0)
+
+        self.entry = Gtk.Entry()
+        self.entry.get_style_context().add_class("search")
+        self.entry.set_placeholder_text("搜索剪贴板历史…")
+        self.entry.set_tooltip_text(
+            "搜索完整文本与文件路径；支持 type:text|image|files 与 pin:1|0 前缀")
+        self.entry.set_hexpand(True)
+        self.entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "system-search-symbolic")
+        self.entry.set_icon_activatable(Gtk.EntryIconPosition.PRIMARY, False)
+        self.entry.connect("changed", self.on_search_changed)
+        self.entry.connect("activate", self.on_entry_activate)
+        self.entry.connect("key-press-event", self.on_entry_key)
+        self.entry.connect("icon-release", self.on_entry_icon)
+        header.pack_start(self.entry, False, False, 0)
+
+        filters = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        filters.get_style_context().add_class("filters")
+        for kind, label in (("all", "全部"), ("text", "文本"),
+                            ("image", "图片"), ("files", "文件")):
+            btn = Gtk.Button(label=label)
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            btn.set_focus_on_click(False)
+            btn.set_tooltip_text("按类型筛选（Ctrl+Tab 切换）")
+            btn.get_style_context().add_class("filter-btn")
+            btn.connect("clicked", self.on_filter_clicked, kind)
+            filters.pack_start(btn, False, False, 0)
+            self.filter_btns[kind] = btn
+        header.pack_start(filters, False, False, 0)
+        self._update_filter_buttons()
+
+        divider = Gtk.Box()
+        divider.get_style_context().add_class("divider")
+        card.pack_start(divider, False, False, 0)
+
+        # 列表
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_vexpand(True)
+        scrolled.set_margin_top(7)
+        scrolled.set_margin_bottom(7)
+        self.listbox = Gtk.ListBox()
+        self.listbox.get_style_context().add_class("history")
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.set_activate_on_single_click(False)
+        self.listbox.connect("row-activated", self.on_row_activated)
+        self.listbox.connect("button-release-event", self.on_list_button)
+        scrolled.add(self.listbox)
+        card.pack_start(scrolled, True, True, 0)
+        self.scrolled = scrolled
+        scrolled.get_vadjustment().connect("value-changed", self.on_scroll)
+
+        # 删除单条后的撤销提示条（默认隐藏）
+        self.undo_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.undo_bar.get_style_context().add_class("undo-bar")
+        self.undo_label = Gtk.Label(label="")
+        self.undo_label.get_style_context().add_class("undo-text")
+        self.undo_label.set_xalign(0.0)
+        self.undo_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.undo_label.set_hexpand(True)
+        self.undo_btn = Gtk.Button(label="撤销 (Ctrl+Z)")
+        self.undo_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.undo_btn.set_focus_on_click(False)
+        self.undo_btn.get_style_context().add_class("undo-btn")
+        self.undo_btn.connect("clicked", self.on_undo_clicked)
+        self.undo_bar.pack_start(self.undo_label, True, True, 0)
+        self.undo_bar.pack_end(self.undo_btn, False, False, 0)
+        card.pack_start(self.undo_bar, False, False, 0)
+        self.undo_bar.hide()
+
+        # 底部快捷键提示
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        footer.get_style_context().add_class("footer")
+        footer.set_halign(Gtk.Align.CENTER)
+        footer.set_hexpand(True)
+        self._add_hint(footer, "↑ ↓", "选择")
+        self._add_hint(footer, "Enter", "粘贴")
+        self._add_hint(footer, "Ctrl 1-9", "快贴")
+        self._add_hint(footer, "Ctrl Enter", "仅复制")
+        self._add_hint(footer, "Ctrl Del", "删除")
+        self._add_hint(footer, "Esc", "关闭")
+        card.pack_start(footer, False, False, 0)
+
+        self.win.connect("key-press-event", self.on_window_key)
+        self.win.connect("focus-in-event", self.on_focus_in)
+        self.win.connect("focus-out-event", self.on_focus_out)
+        self.win.connect("delete-event", self.on_delete)
+        self.win.connect("destroy", self.on_destroy)
+
+        self.rebuild()
+
+    @staticmethod
+    def _add_hint(parent, key, text):
+        item = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        k = Gtk.Label(label=key)
+        k.get_style_context().add_class("key")
+        k.set_valign(Gtk.Align.CENTER)
+        t = Gtk.Label(label=text)
+        t.get_style_context().add_class("hint")
+        t.set_valign(Gtk.Align.CENTER)
+        item.pack_start(k, False, False, 0)
+        item.pack_start(t, False, False, 0)
+        parent.pack_start(item, False, False, 0)
+
+    # ---------- 主题 ----------
+    def detect_dark(self):
+        override = os.environ.get("CLIPBOARD_HISTORY_THEME", "").strip().lower()
+        if override in ("dark", "light"):
+            return override == "dark"
+        try:
+            name = (self.style_settings.get_string("style-name") or "").lower()
+        except Exception:
+            name = ""
+        if "dark" in name or "black" in name:
+            return True
+        if "light" in name or "white" in name:
+            return False
+        try:
+            gt = (self.gtk_settings.get_property("gtk-theme-name") or "").lower()
+        except Exception:
+            gt = ""
+        if "dark" in gt or "black" in gt:
+            return True
+        if "light" in gt or "white" in gt:
+            return False
+        try:
+            return bool(self.gtk_settings.get_property("gtk-application-prefer-dark-theme"))
+        except Exception:
+            return False
+
+    def system_accent(self):
+        try:
+            if self.style_settings.get_boolean("use-custom-highlight-color"):
+                c = self.style_settings.get_string("custom-highlight-color").strip()
+                if is_valid_hex(c):
+                    return _rgb_to_hex(_hex_to_rgb(c))
+        except Exception:
+            pass
+        try:
+            ctx = self.win.get_style_context()
+            for cname in ("hover_bg_color_ukui", "active_bg_color_ukui", "theme_selected_bg_color"):
+                ok, col = ctx.lookup_color(cname)
+                if ok:
+                    hexv = _rgb_to_hex((col.red * 255, col.green * 255, col.blue * 255))
+                    if hexv != "#000000":
+                        return hexv
+        except Exception:
+            pass
+        return "#3d6be5"
+
+    def font_info(self):
+        family = "Noto Sans CJK SC"
+        base = 10.0
+        try:
+            fn = self.gtk_settings.get_property("gtk-font-name") or ""
+            parts = fn.rsplit(" ", 1)
+            if len(parts) == 2:
+                family = parts[0].strip() or family
+                base = float(parts[1])
+            elif fn.strip():
+                family = fn.strip()
+        except Exception:
+            pass
+        base = max(8.0, min(16.0, base))
+        return family, base
+
+    def build_palette(self):
+        dark = self.detect_dark()
+        base_accent = self.system_accent()
+        if dark:
+            accent = lighten(base_accent, 0.18)
+            p = {
+                "card_bg": "#191b21",
+                "border": "#2b303c",
+                "title": "#f4f6fa",
+                "count": "#7f899b",
+                "danger": "#f27a7d",
+                "divider": "#262b35",
+                "entry_bg": "#222630",
+                "entry_border": "#2f3542",
+                "entry_focus_bg": "#1e222b",
+                "entry_text": "#eef1f6",
+                "placeholder": "#7c8698",
+                "accent": accent,
+                "icon": "#7c8698",
+                "hover_bg": "#22262f",
+                "selected_bg": mix(accent, "#191b21", 0.20),
+                "selected_border": mix(accent, "#191b21", 0.42),
+                "badge_bg": "#272c37",
+                "badge_text": "#9aa4b5",
+                "badge_sel_bg": base_accent,
+                "badge_sel_text": "#ffffff",
+                "preview": "#edf0f5",
+                "selected_preview": "#ffffff",
+                "meta": "#7f899b",
+                "selected_meta": "#c9c1e0",
+                "key_bg": "#232833",
+                "key_border": "#343b4a",
+                "key_text": "#b3bccb",
+                "hint": "#737d8e",
+                "empty_title": "#c3cad6",
+                "empty_sub": "#6c7686",
+                "scroll_slider": "#3a4150",
+                "scroll_hover": "#4a5263",
+            }
+        else:
+            accent = base_accent
+            p = {
+                "card_bg": "#ffffff",
+                "border": "#e2e6ed",
+                "title": "#171a21",
+                "count": "#8b95a5",
+                "danger": "#d64545",
+                "divider": "#edf0f5",
+                "entry_bg": "#f4f6f9",
+                "entry_border": "#e3e7ee",
+                "entry_focus_bg": "#ffffff",
+                "entry_text": "#181b22",
+                "placeholder": "#9aa4b4",
+                "accent": accent,
+                "icon": "#8f99a9",
+                "hover_bg": "#f6f8fb",
+                "selected_bg": mix(accent, "#ffffff", 0.09),
+                "selected_border": mix(accent, "#ffffff", 0.16),
+                "badge_bg": "#eef1f6",
+                "badge_text": "#657084",
+                "badge_sel_bg": base_accent,
+                "badge_sel_text": "#ffffff",
+                "preview": "#1e222a",
+                "selected_preview": "#171a21",
+                "meta": "#8b95a5",
+                "selected_meta": "#6f5a94",
+                "key_bg": "#f4f6f9",
+                "key_border": "#e2e6ed",
+                "key_text": "#5d6675",
+                "hint": "#8b95a5",
+                "empty_title": "#697386",
+                "empty_sub": "#9aa4b4",
+                "scroll_slider": "#d5dae3",
+                "scroll_hover": "#bcc4d1",
+            }
+        family, base = self.font_info()
+        esc_family = family.replace("\\", "\\\\").replace('"', '\\"')
+        p["font_family"] = '"%s", "Source Han Sans SC", "WenQuanYi Micro Hei", sans-serif' % esc_family
+        p["f_title"] = round(base + 3.5, 1)
+        p["f_entry"] = round(base + 1.5, 1)
+        p["f_preview"] = round(base + 0.5, 1)
+        p["f_small"] = round(base - 0.5, 1)
+        p["f_key"] = round(base - 1.0, 1)
+        p["f_empty_title"] = round(base + 1.0, 1)
+        return p, dark
+
+    def apply_theme(self):
+        p, _dark = self.build_palette()
+        css = CSS_TEMPLATE.substitute(p).encode("utf-8")
+        try:
+            self.css.load_from_data(css)
+        except Exception:
+            basic = CSS_TEMPLATE.safe_substitute(p).encode("utf-8")
+            try:
+                self.css.load_from_data(basic)
+            except Exception:
+                pass
+        st = self.win.get_style_context()
+        if self.composited:
+            st.remove_class("solid")
+        else:
+            st.add_class("solid")
+
+    def on_theme_setting_changed(self, *_args):
+        if self._theme_source is not None:
+            return
+        self._theme_source = GLib.timeout_add(120, self._apply_theme_later)
+
+    def _apply_theme_later(self):
+        self._theme_source = None
+        self.apply_theme()
+        return False
+
+    # ---------- 类型筛选 ----------
+    def _update_filter_buttons(self):
+        for kind, btn in getattr(self, "filter_btns", {}).items():
+            try:
+                ctx = btn.get_style_context()
+                if kind == self._filter:
+                    ctx.add_class("active")
+                else:
+                    ctx.remove_class("active")
+            except Exception:
+                pass
+
+    def on_filter_clicked(self, _btn, kind):
+        self.set_filter(kind)
+        try:
+            self.entry.grab_focus()
+        except Exception:
+            pass
+
+    def set_filter(self, kind):
+        if kind not in ("all", "text", "image", "files"):
+            return
+        if kind == self._filter:
+            return
+        self._filter = kind
+        self._update_filter_buttons()
+        self.rebuild()
+
+    def cycle_filter(self, step=1):
+        order = ("all", "text", "image", "files")
+        try:
+            idx = order.index(self._filter)
+        except ValueError:
+            idx = 0
+        self.set_filter(order[(idx + step) % len(order)])
+
+    # ---------- 列表构建 ----------
+    def rebuild(self):
+        self._building = True
+        self._render_gen += 1
+        self._thumb_widgets.clear()
+        try:
+            for child in self.listbox.get_children():
+                self.listbox.remove(child)
+                try:
+                    child.item = None
+                except Exception:
+                    pass
+                if len(self._row_pool) < ROW_POOL_MAX and hasattr(child, "_kch_widgets"):
+                    self._row_pool.append(child)
+            if len(self._row_pool) > ROW_POOL_MAX:
+                self._row_pool = self._row_pool[-ROW_POOL_MAX:]
+            self._built = 0
+
+            raw_tokens = [t for t in self.entry.get_text().strip().lower().split() if t]
+            flt = self._filter
+            kind = flt
+            pinned = None
+            tokens = []
+            for tok in raw_tokens:
+                if tok.startswith("type:"):
+                    val = tok[5:]
+                    if val in ("all", "text", "image", "files"):
+                        kind = val
+                        continue
+                if tok.startswith("pin:"):
+                    val = tok[4:]
+                    if val in ("1", "yes", "true", "on"):
+                        pinned = True
+                        continue
+                    if val in ("0", "no", "false", "off"):
+                        pinned = False
+                        continue
+                tokens.append(tok)
+            filtered = bool(tokens or kind != "all" or pinned is not None)
+            if filtered:
+                # 类型筛选与搜索下推到 SQLite，完整匹配长文本与文件路径
+                items = load_items(tokens, kind=kind, pinned=pinned)
+            else:
+                items = list(self.all_items)
+            self.shown = items
+
+            try:
+                if filtered:
+                    self.count_label.set_text(
+                        "匹配 %d / 共 %d 条" % (len(items), len(self.all_items)))
+                else:
+                    self.count_label.set_text("共 %d 条" % len(self.all_items))
+                self.clear_btn.set_sensitive(bool(self.all_items))
+                self.pin_btn.set_sensitive(bool(items))
+            except Exception:
+                pass
+
+            if not items:
+                self._add_empty_row(searching=bool(self.all_items))
+                return
+        finally:
+            self._building = False
+
+        self._build_chunk()
+        first = self.listbox.get_row_at_index(0)
+        if first is not None:
+            self.listbox.select_row(first)
+        self.scroll_to_selected()
+
+    def on_scroll(self, adj):
+        if self._building or self._built >= len(self.shown):
+            return
+        # 滚动接近底部时再追加下一批，启动时只创建可见区域附近的行控件
+        if adj.get_value() + adj.get_page_size() >= adj.get_upper() - 320:
+            self._build_chunk()
+
+    def _request_thumb(self, image_path, widget):
+        """缩略图缓存缺失时后台生成，生成完成后在主线程回填这些占位控件。"""
+        if not image_path or image_path in self._thumb_failed:
+            return
+        self._thumb_widgets.setdefault(image_path, []).append(widget)
+        if image_path in self._thumb_pending:
+            return
+        self._thumb_pending.add(image_path)
+
+        def worker():
+            tp = save_thumb_from_source(image_path)
+            try:
+                GLib.idle_add(self._on_thumb_done, image_path, tp)
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=worker, name="kch-thumb", daemon=True).start()
+        except Exception:
+            self._thumb_pending.discard(image_path)
+            self._thumb_widgets.pop(image_path, None)
+
+    def _on_thumb_done(self, image_path, tp):
+        self._thumb_pending.discard(image_path)
+        pb = None
+        if tp:
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file(tp)
+            except Exception:
+                pb = None
+        widgets = self._thumb_widgets.pop(image_path, [])
+        if pb is None:
+            self._thumb_failed.add(image_path)
+            return False
+        if self._visible:
+            self._thumb_cache[image_path] = pb
+        for widget in widgets:
+            try:
+                widget.set_from_pixbuf(pb)
+            except Exception:
+                pass
+        return False
+
+    def _new_pool_row(self):
+        """创建可复用的列表行控件骨架（徽标 + 图标/缩略图 + 预览文本 + 元信息）。"""
+        row = Gtk.ListBoxRow()
+        row.get_style_context().add_class("item")
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+
+        badge = Gtk.Label()
+        badge.get_style_context().add_class("badge")
+        badge.set_valign(Gtk.Align.START)
+        badge.set_margin_top(1)
+        badge.set_size_request(26, 26)
+        box.pack_start(badge, False, False, 0)
+
+        icon = Gtk.Image()
+        icon.set_valign(Gtk.Align.CENTER)
+        icon.set_no_show_all(True)
+        box.pack_start(icon, False, False, 0)
+
+        prev = Gtk.Label()
+        prev.get_style_context().add_class("preview")
+        prev.set_xalign(0.0)
+        prev.set_yalign(0.0)
+        prev.set_line_wrap(True)
+        prev.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        prev.set_lines(2)
+        prev.set_ellipsize(Pango.EllipsizeMode.END)
+        prev.set_max_width_chars(40)
+        prev.set_hexpand(True)
+        box.pack_start(prev, True, True, 0)
+
+        meta = Gtk.Label()
+        meta.get_style_context().add_class("meta")
+        meta.set_valign(Gtk.Align.START)
+        meta.set_margin_top(2)
+        meta.set_xalign(1.0)
+        box.pack_start(meta, False, False, 0)
+
+        row.add(box)
+        row._kch_widgets = (badge, icon, prev, meta)
+        row.item = None
+        return row
+
+    def _bind_row(self, row, it, idx):
+        """把历史条目绑定到（可能复用的）行控件，避免重建时反复创建/销毁控件。"""
+        badge, icon, prev, meta = row._kch_widgets
+        row.item = it
+        badge.set_text("%d" % (idx + 1))
+
+        kind = it.get("kind") or "text"
+        if kind == "image" and it.get("payload"):
+            prev_text = it.get("content") or "[图片]"
+            try:
+                img_path = it["payload"]
+                pb = self._thumb_cache.get(img_path)
+                if pb is None:
+                    pb = load_thumb(img_path)
+                    if pb is not None:
+                        self._thumb_cache[img_path] = pb
+                if pb is not None:
+                    icon.clear()
+                    icon.set_size_request(-1, -1)
+                    icon.set_pixel_size(-1)
+                    icon.set_from_pixbuf(pb)
+                    icon.show()
+                else:
+                    # 缓存缺失时不阻塞 UI 线程：先占位，后台生成后再填充
+                    icon.clear()
+                    icon.set_from_icon_name("image-x-generic-symbolic", Gtk.IconSize.MENU)
+                    icon.set_pixel_size(24)
+                    icon.set_size_request(THUMB_W, THUMB_H)
+                    icon.show()
+                    self._request_thumb(img_path, icon)
+            except Exception:
+                icon.hide()
+        elif kind == "files":
+            icon.clear()
+            icon.set_from_icon_name("folder-symbolic", Gtk.IconSize.MENU)
+            icon.set_pixel_size(22)
+            icon.set_size_request(-1, -1)
+            icon.show()
+            prev_text = it.get("content") or "[文件]"
+        else:
+            icon.clear()
+            icon.set_size_request(-1, -1)
+            icon.hide()
+            prev_text = preview_text(it.get("content") or "")
+
+        prev.set_text(prev_text)
+
+        meta_text = rel_time(it["used_at"])
+        tags = []
+        if it.get("pinned"):
+            tags.append("已置顶")
+        if kind == "text" and it.get("rich"):
+            tags.append("富文本")
+        if tags:
+            meta_text = "  ·  ".join(tags) + "  ·  " + meta_text
+        if it.get("use_count", 1) > 1:
+            meta_text += "  ·  ×%d" % it["use_count"]
+        meta.set_text(meta_text)
+        return row
+
+    def _build_chunk(self):
+        if self._building:
+            return False
+        items = self.shown
+        total = len(items)
+        if self._built >= total:
+            return False
+        self._building = True
+        try:
+            end = min(total, self._built + RENDER_CHUNK)
+            for idx in range(self._built, end):
+                it = items[idx]
+                if self._row_pool:
+                    row = self._row_pool.pop()
+                else:
+                    row = self._new_pool_row()
+                self._bind_row(row, it, idx)
+                self.listbox.add(row)
+                row.show_all()
+
+            self._built = end
+        finally:
+            self._building = False
+        return self._built < total
+
+    def _add_empty_row(self, searching):
+        row = Gtk.ListBoxRow()
+        row.get_style_context().add_class("empty-row")
+        row.set_selectable(False)
+        row.set_activatable(False)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_margin_top(48)
+        box.set_margin_bottom(48)
+        icon_name = "system-search-symbolic" if searching else "edit-paste-symbolic"
+        img = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.DIALOG)
+        img.set_pixel_size(44)
+        img.get_style_context().add_class("empty-icon")
+        box.pack_start(img, False, False, 0)
+        title = Gtk.Label(label="没有找到匹配的记录" if searching else "暂无剪贴板历史")
+        title.get_style_context().add_class("empty-title")
+        box.pack_start(title, False, False, 0)
+        sub = Gtk.Label(label="换个关键词试试" if searching else "复制文字、图片或文件后会自动记录在这里")
+        sub.get_style_context().add_class("empty-sub")
+        box.pack_start(sub, False, False, 0)
+        row.add(box)
+        self.listbox.add(row)
+        self.listbox.show_all()
+
+    def select_index(self, idx):
+        if not self.shown:
+            return
+        idx = max(0, min(len(self.shown) - 1, idx))
+        while self._built <= idx and self._built < len(self.shown):
+            self._build_chunk()
+        row = self.listbox.get_row_at_index(idx)
+        if row is not None:
+            self.listbox.select_row(row)
+            self.scroll_to_selected()
+
+    def selected_index(self):
+        row = self.listbox.get_selected_row()
+        if row is None:
+            return -1
+        return row.get_index()
+
+    def scroll_to_selected(self):
+        row = self.listbox.get_selected_row()
+        if row is None:
+            return
+        adj = self.scrolled.get_vadjustment()
+        alloc = row.get_allocation()
+        upper = adj.get_upper()
+        page = adj.get_page_size()
+        if upper <= page:
+            return
+        top = alloc.y
+        bottom = alloc.y + alloc.height
+        cur = adj.get_value()
+        if top < cur:
+            adj.set_value(top)
+        elif bottom > cur + page:
+            adj.set_value(min(bottom - page, upper - page))
+
+    def move_selection(self, delta):
+        if not self.shown:
+            return
+        idx = self.selected_index()
+        if idx < 0:
+            self.select_index(0)
+        else:
+            self.select_index(idx + delta)
+
+    # ---------- 事件 ----------
+    def on_search_changed(self, entry):
+        has_text = bool(entry.get_text())
+        entry.set_icon_from_icon_name(
+            Gtk.EntryIconPosition.SECONDARY, "edit-clear-symbolic" if has_text else None
+        )
+        entry.set_icon_activatable(Gtk.EntryIconPosition.SECONDARY, has_text)
+        # 连续输入时合并刷新，避免每敲一个字就重建整张列表
+        if self._search_source is not None:
+            GLib.source_remove(self._search_source)
+        self._search_source = GLib.timeout_add(
+            SEARCH_DEBOUNCE_MS, self._apply_search_debounced
+        )
+
+    def _apply_search_debounced(self):
+        self._search_source = None
+        self.rebuild()
+        return False
+
+    def _flush_search(self):
+        if self._search_source is not None:
+            try:
+                GLib.source_remove(self._search_source)
+            except Exception:
+                pass
+            self._search_source = None
+            self.rebuild()
+
+    def on_entry_icon(self, entry, pos, _event):
+        if pos == Gtk.EntryIconPosition.SECONDARY:
+            entry.set_text("")
+            entry.grab_focus()
+
+    def on_entry_activate(self, _entry):
+        self._flush_search()
+        self.copy_selected()
+
+    def _handle_quick_shortcuts(self, event):
+        """Ctrl+Tab 切换类型筛选；Ctrl+1..9 直接粘贴当前列表第 N 条。"""
+        kv = event.keyval
+        state = event.state
+        if not (state & Gdk.ModifierType.CONTROL_MASK):
+            return False
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        alt = bool(state & Gdk.ModifierType.MOD1_MASK)
+        if kv in (Gdk.KEY_Tab, Gdk.KEY_KP_Tab, Gdk.KEY_ISO_Left_Tab) and not alt:
+            self._flush_search()
+            reverse = shift or kv == Gdk.KEY_ISO_Left_Tab
+            self.cycle_filter(-1 if reverse else 1)
+            return True
+        if not shift and not alt:
+            num = _digit_from_keyval(kv)
+            if num:
+                self._flush_search()
+                idx = num - 1
+                if idx < len(self.shown):
+                    self.select_index(idx)
+                    self.copy_selected()
+                return True
+        return False
+
+    def on_entry_key(self, _widget, event):
+        if self._handle_quick_shortcuts(event):
+            return True
+        kv = event.keyval
+        state = event.state
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        if ctrl and not shift and kv in (Gdk.KEY_z, Gdk.KEY_Z) and self._undo_state is not None:
+            self._flush_search()
+            self.undo_delete()
+            return True
+        if kv in (Gdk.KEY_Up, Gdk.KEY_KP_Up, Gdk.KEY_Down, Gdk.KEY_KP_Down,
+                  Gdk.KEY_Page_Up, Gdk.KEY_Page_Down):
+            self._flush_search()
+        if kv in (Gdk.KEY_Up, Gdk.KEY_KP_Up):
+            self.move_selection(-1)
+            return True
+        if kv in (Gdk.KEY_Down, Gdk.KEY_KP_Down):
+            self.move_selection(1)
+            return True
+        if kv == Gdk.KEY_Page_Up:
+            self.move_selection(-PAGE_STEP)
+            return True
+        if kv == Gdk.KEY_Page_Down:
+            self.move_selection(PAGE_STEP)
+            return True
+        if kv in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter) and ctrl:
+            self._flush_search()
+            self.copy_selected(autopaste=False)
+            return True
+        if kv == Gdk.KEY_Escape:
+            if self.entry.get_text():
+                self.entry.set_text("")
+                return True
+            self.close()
+            return True
+        if kv == Gdk.KEY_Delete and ctrl and not shift:
+            self._flush_search()
+            self.delete_selected()
+            return True
+        if kv in (Gdk.KEY_p, Gdk.KEY_P) and ctrl and not shift:
+            self.toggle_selected_pin()
+            return True
+        return False
+
+    def on_window_key(self, _widget, event):
+        if self._handle_quick_shortcuts(event):
+            return True
+        state = event.state
+        if ((state & Gdk.ModifierType.CONTROL_MASK)
+                and not (state & Gdk.ModifierType.SHIFT_MASK)
+                and event.keyval in (Gdk.KEY_z, Gdk.KEY_Z)
+                and self._undo_state is not None):
+            self.undo_delete()
+            return True
+        if event.keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    def on_row_activated(self, _listbox, row):
+        it = getattr(row, "item", None)
+        if it is not None:
+            self.copy_item(it)
+
+    def on_list_button(self, _widget, event):
+        if event.type != Gdk.EventType.BUTTON_RELEASE or event.button != 1:
+            return False
+        row = self.listbox.get_row_at_y(int(event.y + self._list_offset()))
+        it = getattr(row, "item", None) if row is not None else None
+        if it is not None:
+            self.copy_item(it)
+            return True
+        return False
+
+    def _list_offset(self):
+        try:
+            return self.scrolled.get_vadjustment().get_value()
+        except Exception:
+            return 0.0
+
+    def on_focus_in(self, *_args):
+        self.was_active = True
+        if self._close_source is not None:
+            GLib.source_remove(self._close_source)
+            self._close_source = None
+        return False
+
+    def on_focus_out(self, *_args):
+        if self.was_active and self._close_source is None:
+            self._close_source = GLib.timeout_add(
+                FOCUS_OUT_GRACE_MS, self._maybe_close
+            )
+        return False
+
+    def _maybe_close(self):
+        self._close_source = None
+        if self._modal is not None:
+            return False
+        if self.resident and not self._visible:
+            return False
+        try:
+            if not self.win.is_active():
+                if self.resident:
+                    self.hide_panel()
+                else:
+                    self.close()
+        except Exception:
+            pass
+        return False
+
+    def on_delete(self, *_args):
+        if self.resident:
+            self.hide_panel()
+        else:
+            self.close()
+        return True
+
+    def on_destroy(self, *_args):
+        # 非常驻模式窗口销毁后立即结束进程，跳过无必要的 GTK/Python 析构
+        if self.resident:
+            return
+        self._fast_exit()
+
+    @staticmethod
+    def _fast_exit():
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        os._exit(0)
+
+    # ---------- 动作 ----------
+    def copy_selected(self, autopaste=True):
+        row = self.listbox.get_selected_row()
+        it = getattr(row, "item", None) if row is not None else None
+        if it is not None:
+            self.copy_item(it, autopaste=autopaste)
+
+    @staticmethod
+    def _file_too_large(uri_payload):
+        """检查文件 URI 列表中是否有超过阈值的文件，返回 (是否超大, 最大字节数)。"""
+        try:
+            from urllib.parse import unquote, urlparse
+            max_size = 0
+            for line in (uri_payload or "").replace("\r", "\n").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                u = urlparse(line)
+                if u.scheme == "file":
+                    path = unquote(u.path)
+                    try:
+                        sz = os.path.getsize(path)
+                    except OSError:
+                        continue
+                    max_size = max(max_size, sz)
+                    if sz > FILE_AUTOPASTE_MAX:
+                        return True, sz
+            return False, max_size
+        except Exception:
+            return False, 0
+
+    @staticmethod
+    def _notify(title, msg):
+        try:
+            subprocess.Popen(
+                [NOTIFY_SEND, title, msg],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
+
+    def _spawn_autopaste(self, target_xid="", wait_exit=True):
+        """派生独立进程，等面板隐藏、焦点回到原窗口后自动发送 Ctrl+V。
+
+        wait_exit=True 仅用于非常驻模式：等待本面板进程退出后再粘贴。
+        常驻模式下传 0，由 autopaste 直接等待目标窗口重新获得焦点。
+        """
+        try:
+            xid = 0
+            gdk_win = self.win.get_window()
+            if gdk_win is not None:
+                try:
+                    xid = gdk_win.get_xid()
+                except Exception:
+                    xid = 0
+            picker_pid = str(os.getpid()) if wait_exit else "0"
+            subprocess.Popen(
+                [PYTHON_BIN, "-S", AUTOPASTE_BIN,
+                 str(xid), str(target_xid or ""), picker_pid],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except Exception:
+            pass
+
+    def _set_clipboard_multi(self, pairs):
+        """用多格式持有者写入剪贴板；等待 READY 确认选区生效，失败返回 False 供回退 wl-copy。"""
+        owner = CLIP_OWNER_BIN
+        frame = _clip_frame(pairs)
+        if not frame or not owner:
+            return False
+        if not (os.path.isfile(owner) and os.access(owner, os.X_OK)):
+            return False
+        fd = -1
+        tmp_path = None
+        proc = None
+        try:
+            _secure_dir(BASE)
+            fd, tmp_path = tempfile.mkstemp(prefix=".clip-", dir=BASE)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            view = memoryview(frame)
+            off = 0
+            while off < len(view):
+                n = os.write(fd, view[off:])
+                if n <= 0:
+                    return False
+                off += n
+            os.lseek(fd, 0, os.SEEK_SET)
+            proc = subprocess.Popen(
+                [PYTHON_BIN, "-S", owner],
+                stdin=fd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            ok = False
+            try:
+                ready, _, _ = select.select([proc.stdout], [], [], 1.5)
+                if ready:
+                    line = proc.stdout.readline()
+                    ok = line.strip() == b"READY"
+            except Exception:
+                ok = False
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if not ok:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.3)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=0.2)
+                    except Exception:
+                        pass
+            return ok
+        except Exception:
+            return False
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def copy_item(self, it, autopaste=True):
+        kind = it.get("kind") or "text"
+        cmd = [WL_COPY]
+        data = b""
+        copied = False
+        try:
+            if kind == "image":
+                path = it.get("payload") or ""
+                if not path or not os.path.isfile(path):
+                    self._notify("剪贴板历史", "图片文件已不存在，无法复制")
+                    return
+                mime = it.get("mime") or "image/png"
+                cmd = [WL_COPY, "--type", mime]
+                timeout = _copy_timeout(os.path.getsize(path))
+                # 直接让 wl-copy 从文件读取二进制，避免把整张图片读进 Python 再经管道二次拷贝
+                with open(path, "rb") as src:
+                    p = subprocess.Popen(
+                        cmd, stdin=src,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                try:
+                    p.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        p.kill()
+                        p.wait(timeout=0.2)
+                    except Exception:
+                        pass
+                copied = True
+            elif kind == "files" and it.get("payload"):
+                payload = it["payload"]
+                too_large, max_sz = self._file_too_large(payload)
+                if too_large:
+                    autopaste = False
+                    self._notify("剪贴板历史", "文件较大（%.1f MB），已复制到剪贴板，请手动粘贴" % (max_sz / 1048576.0))
+                pairs = _clip_file_payloads(payload)
+                if pairs and self._set_clipboard_multi(pairs):
+                    copied = True
+                else:
+                    # 多格式写入不可用时回退为只提供标准 text/uri-list
+                    cmd = [WL_COPY, "--type", "text/uri-list"]
+                    data = (payload.rstrip("\r\n") + "\r\n").encode("utf-8")
+            else:
+                item_id = it.get("id")
+                full, html = load_text_and_html(item_id) if item_id is not None else (None, None)
+                text = full if full is not None else (it.get("content") or "")
+                if html:
+                    pairs = _clip_rich_payloads(text, html)
+                    if pairs and self._set_clipboard_multi(pairs):
+                        copied = True
+                    else:
+                        # 多格式写入不可用时回退为纯文本，避免丢失粘贴内容
+                        cmd = [WL_COPY]
+                        data = text.encode("utf-8")
+                else:
+                    cmd = [WL_COPY]
+                    data = text.encode("utf-8")
+
+            if not copied:
+                p = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                try:
+                    p.communicate(input=data if data else None,
+                                  timeout=_copy_timeout(len(data)))
+                except subprocess.TimeoutExpired:
+                    try:
+                        p.kill()
+                        p.communicate(timeout=0.2)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        target = getattr(self, "_target_xid", "") or ""
+        if self.resident:
+            # 先隐藏面板让焦点立即回到原窗口，再在进程内等待焦点并注入 Ctrl+V
+            self.hide_panel()
+            if autopaste:
+                self._start_autopaste(target)
+        else:
+            if autopaste:
+                self._spawn_autopaste(target_xid=target, wait_exit=True)
+            self.close()
+
+    def _clear_undo(self, finalize=True):
+        """清除撤销状态与提示条；finalize=True 时同时清理未恢复图片的延迟删除文件。"""
+        src = getattr(self, "_undo_source", None)
+        self._undo_source = None
+        if src is not None:
+            try:
+                GLib.source_remove(src)
+            except Exception:
+                pass
+        state = getattr(self, "_undo_state", None)
+        self._undo_state = None
+        if finalize and state is not None:
+            payload = state.get("payload")
+            if (state.get("kind") == "image" and payload
+                    and not _payload_in_use(payload)):
+                _remove_image_files(payload)
+        try:
+            self.undo_bar.hide()
+        except Exception:
+            pass
+
+    def _show_undo(self, row):
+        """删除单条后显示底部撤销条，超时后自动清理状态。"""
+        self._undo_state = row
+        raw = (row.get("content") or "").replace("\r", " ").replace("\n", " ").strip()
+        if len(raw) > 26:
+            raw = raw[:26] + "…"
+        try:
+            self.undo_label.set_text("已删除：%s" % (raw or "该条历史"))
+            self.undo_bar.show_all()
+        except Exception:
+            pass
+        if self._undo_source is not None:
+            try:
+                GLib.source_remove(self._undo_source)
+            except Exception:
+                pass
+        self._undo_source = GLib.timeout_add(UNDO_MS, self._undo_expired)
+
+    def _undo_expired(self):
+        self._undo_source = None
+        self._clear_undo(finalize=True)
+        return False
+
+    def on_undo_clicked(self, _btn=None):
+        self.undo_delete()
+        try:
+            self.entry.grab_focus()
+        except Exception:
+            pass
+
+    def undo_delete(self):
+        """撤销最近一次单条删除：恢复数据库记录并刷新列表与缩略图。"""
+        state = self._undo_state
+        if not state:
+            return False
+        src = self._undo_source
+        self._undo_source = None
+        self._undo_state = None
+        if src is not None:
+            try:
+                GLib.source_remove(src)
+            except Exception:
+                pass
+        try:
+            self.undo_bar.hide()
+        except Exception:
+            pass
+        if not restore_item(state):
+            # 恢复失败（如磁盘异常）时保留状态，允许再次尝试
+            self._undo_state = state
+            try:
+                self.undo_label.set_text("恢复失败，请重试")
+                self.undo_bar.show_all()
+                self._undo_source = GLib.timeout_add(3000, self._undo_expired)
+            except Exception:
+                pass
+            return False
+        _snapshot_after_write()
+        self.all_items = load_items()
+        self.rebuild()
+        rid = state.get("id")
+        rhash = state.get("hash")
+        for i, x in enumerate(self.shown):
+            if x.get("id") == rid or (rhash and x.get("hash") == rhash):
+                self.select_index(i)
+                break
+        return True
+
+    def delete_selected(self):
+        idx = self.selected_index()
+        if idx < 0 or idx >= len(self.shown):
+            return
+        it = self.shown[idx]
+        full_row = load_full_item(it["id"])
+        if delete_item(it["id"], keep_files=True):
+            self._clear_undo(finalize=True)
+            if full_row is not None:
+                self._show_undo(full_row)
+            self.all_items = [x for x in self.all_items if x["id"] != it["id"]]
+            if it.get("payload"):
+                self._thumb_cache.pop(it["payload"], None)
+                self._thumb_widgets.pop(it["payload"], None)
+                self._thumb_failed.discard(it["payload"])
+            new_idx = min(idx, max(0, len(self.shown) - 2))
+            self.rebuild()
+            self.select_index(new_idx)
+
+    def toggle_selected_pin(self):
+        idx = self.selected_index()
+        if idx < 0 or idx >= len(self.shown):
+            return
+        it = self.shown[idx]
+        item_id = it.get("id")
+        if item_id is None:
+            return
+        new_val = 0 if it.get("pinned") else 1
+        if not set_pinned(item_id, new_val):
+            self._notify("剪贴板历史", "置顶设置失败，请稍后重试")
+            return
+        self._cancel_timers()
+        self.all_items = load_items()
+        self.rebuild()
+        for i, x in enumerate(self.shown):
+            if x.get("id") == item_id:
+                self.select_index(i)
+                break
+
+    def on_toggle_pin(self, _btn=None):
+        self.toggle_selected_pin()
+
+    def on_clear_all(self, _btn=None):
+        if not self.all_items:
+            return
+        dialog = Gtk.MessageDialog(
+            transient_for=self.win,
+            modal=True,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.NONE,
+            text="清除全部剪贴板历史？",
+        )
+        dialog.set_title("剪贴板历史")
+        dialog.format_secondary_text(
+            "将删除全部 %d 条历史记录（含文字、图片和文件记录），此操作不可撤销。"
+            % len(self.all_items)
+        )
+        dialog.add_button("取消", Gtk.ResponseType.CANCEL)
+        dialog.add_button("清除全部", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        dialog.set_keep_above(True)
+        self._modal = dialog
+        try:
+            resp = dialog.run()
+        finally:
+            self._modal = None
+            dialog.destroy()
+        if resp == Gtk.ResponseType.OK:
+            self._confirm_clear_all()
+        try:
+            self.win.present()
+            self.entry.grab_focus()
+        except Exception:
+            pass
+
+    def _confirm_clear_all(self):
+        if not clear_all():
+            self._notify("剪贴板历史", "清除失败，请稍后重试")
+            return
+        self._clear_undo(finalize=True)
+        self.all_items = []
+        self.shown = []
+        self._thumb_cache.clear()
+        self._thumb_widgets.clear()
+        self._thumb_failed.clear()
+        if self._search_source is not None:
+            try:
+                GLib.source_remove(self._search_source)
+            except Exception:
+                pass
+            self._search_source = None
+        try:
+            if self.entry.get_text():
+                self.entry.set_text("")
+        except Exception:
+            pass
+        if self._search_source is not None:
+            try:
+                GLib.source_remove(self._search_source)
+            except Exception:
+                pass
+            self._search_source = None
+        self.rebuild()
+        self._notify("剪贴板历史", "已清除全部剪贴板历史")
+        try:
+            self.entry.grab_focus()
+        except Exception:
+            pass
+
+    def close(self):
+        if self.resident:
+            # 常驻模式只隐藏，不退出进程，下次呼出无需重新加载 GTK/重建界面
+            self.hide_panel()
+            return
+        # 直接退出进程：窗口随连接断开立即消失，避开析构等待
+        self._fast_exit()
+
+
+def _on_term_signal(*_args):
+    os._exit(0)
+
+
+def _ensure_db():
+    """启动前自检数据库：缺失时恢复快照/建新库，损坏时隔离恢复，旧库自动补列。"""
+    try:
+        hdb.ensure_db_healthy(BASE, create_snapshot=True, mode="quick")
+        return
+    except Exception:
+        pass
+    # 共用模块异常时回退到 daemon --init，保证面板仍能尝试启动
+    try:
+        subprocess.run([PYTHON_BIN, "-S", DAEMON_BIN, "--init"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def run_legacy():
+    """备用前台模式（常驻进程无法启动时才走这里）。"""
+    _ensure_db()
+    Picker(resident=False)
+    try:
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _on_term_signal)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, _on_term_signal)
+    except Exception:
+        pass
+    Gtk.main()
+    return 0
+
+
+def _acquire_resident_lock():
+    _secure_dir(BASE)
+    try:
+        os.chmod(LOCK_PATH, 0o600)
+    except OSError:
+        pass
+    try:
+        fp = open(RESIDENT_LOCK_PATH, "a+")
+        os.chmod(RESIDENT_LOCK_PATH, 0o600)
+    except Exception:
+        return None
+    try:
+        fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            fp.close()
+        except Exception:
+            pass
+        return None
+    try:
+        fp.seek(0)
+        fp.truncate()
+        fp.write(str(os.getpid()))
+        fp.flush()
+    except Exception:
+        pass
+    return fp
+
+
+def run_resident():
+    """常驻面板进程：预先加载 GTK 与全部界面，通过 Unix socket 接收切换指令。"""
+    lock_fp = _acquire_resident_lock()
+    if lock_fp is None:
+        return 0
+
+    srv = None
+    picker = None
+
+    def cleanup():
+        nonlocal srv
+        if srv is not None:
+            try:
+                srv.close()
+            except Exception:
+                pass
+            srv = None
+        try:
+            if os.path.exists(SOCK_PATH):
+                os.remove(SOCK_PATH)
+        except OSError:
+            pass
+        try:
+            lock_fp.close()
+        except Exception:
+            pass
+
+    try:
+        try:
+            if os.path.exists(SOCK_PATH):
+                os.remove(SOCK_PATH)
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(SOCK_PATH)
+        try:
+            os.chmod(SOCK_PATH, 0o600)
+        except OSError:
+            pass
+        srv.listen(64)
+        srv.setblocking(False)
+    except Exception:
+        cleanup()
+        return 1
+
+    _ensure_db()
+    try:
+        picker = Picker(resident=True)
+    except Exception:
+        cleanup()
+        return 1
+
+    def on_accept(fd, condition):
+        try:
+            conn, _addr = srv.accept()
+        except Exception:
+            return True
+        data = b""
+        try:
+            conn.settimeout(0.2)
+            while len(data) < 128 and b"\n" not in data:
+                chunk = conn.recv(64)
+                if not chunk:
+                    break
+                data += chunk
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        parts = data.decode("utf-8", "replace").strip().split()
+        if not parts:
+            return True
+        action = parts[0]
+        try:
+            if action == "toggle":
+                picker.toggle_panel()
+            elif action == "show":
+                picker.show_panel()
+            elif action == "hide":
+                picker.hide_panel()
+            elif action == "quit":
+                cleanup()
+                os._exit(0)
+        except Exception:
+            pass
+        return True
+
+    try:
+        GLib.io_add_watch(srv.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_accept)
+    except Exception:
+        cleanup()
+        return 1
+
+    def on_term(*_args):
+        cleanup()
+        os._exit(0)
+
+    try:
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, on_term)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, on_term)
+    except Exception:
+        pass
+
+    try:
+        Gtk.main()
+    finally:
+        cleanup()
+    return 0
+
+
+def main():
+    if "--resident" in sys.argv[1:]:
+        return run_resident()
+    return run_legacy()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

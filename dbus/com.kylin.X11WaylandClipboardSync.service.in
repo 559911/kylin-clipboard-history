@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=com.kylin.X11WaylandClipboardSync
+Exec=@PYTHON@ -S @BIN_DIR@/x11-wayland-clipboard-sync

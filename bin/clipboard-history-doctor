@@ -1,0 +1,736 @@
+#!/usr/bin/python3 -S
+# -*- coding: utf-8 -*-
+"""剪贴板历史诊断与自愈工具。
+
+用法:
+  clipboard-history-doctor [status] [--json]   查看数据库、快照、服务与依赖诊断
+  clipboard-history-doctor repair [--json]     自检数据库：损坏则隔离并从快照恢复，同时刷新快照
+  clipboard-history-doctor ensure [--json] [--no-start]
+                                               自检/修复数据库，并确保后台服务、同步服务与常驻面板运行
+                                                （缺失时调用 clipboard-history-reload --start 拉起）
+  -h, --help                                   显示帮助
+
+退出码: 0 状态正常/已成功修复；1 仍有问题；2 参数错误。
+"""
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import clipboard_history_db as db
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".local", "share", "clipboard-history")
+BIN_DIR = os.path.join(HOME, ".local", "bin")
+PICKER_SOCK = os.path.join(BASE, "picker.sock")
+DAEMON_LOCK = os.path.join(BASE, "daemon.lock")
+SYNC_LOCK = os.path.join(BASE, "x11-sync.lock")
+PICKER_LOCK = os.path.join(BASE, "picker-resident.lock")
+RELOAD_BIN = os.path.join(BIN_DIR, "clipboard-history-reload")
+
+SERVICE_DEFS = (
+    ("daemon", "后台记录服务", DAEMON_LOCK, ("clipboard-history-daemon",), "com.kylin.ClipboardHistory"),
+    ("sync", "X11↔Wayland 同步服务", SYNC_LOCK, ("x11-wayland-clipboard-sync",), "com.kylin.X11WaylandClipboardSync"),
+    ("picker", "常驻面板", PICKER_LOCK, ("clipboard-history-picker",), ""),
+)
+
+BIN_NAMES = (
+    "clipboard-history-picker",
+    "clipboard-history-daemon",
+    "clipboard-history-autopaste",
+    "clipboard-history-clip-owner",
+    "clipboard-history-reload",
+    "clipboard-history-toggle",
+    "x11-wayland-clipboard-sync",
+)
+
+DISK_MIN_FREE = 100 * 1024 * 1024   # 数据分区剩余空间告警阈值（100MB）
+SNAPSHOT_STALE_SEC = 120            # 快照记录数落后于数据库且超过该时长视为未及时刷新
+WRITE_FAIL_WINDOW = 3600            # 最近该时长内的 write-fail 日志作为问题提示
+
+
+def _read_pid(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            s = f.read().strip()
+        if s.isdigit() and int(s) > 1:
+            return int(s)
+    except OSError:
+        pass
+    return 0
+
+
+def _pid_alive(pid):
+    if not pid or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _pid_cmdline(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
+
+
+def _get_bus():
+    dist = "/usr/lib/python3/dist-packages"
+    try:
+        if dist not in sys.path and os.path.isdir(dist):
+            sys.path.insert(0, dist)
+        import gi
+        gi.require_version("Gio", "2.0")
+        gi.require_version("GLib", "2.0")
+        from gi.repository import Gio, GLib
+        return Gio, GLib, Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except Exception:
+        return None, None, None
+
+
+_BUS_CACHE = {}
+
+
+def _dbus_owner(name):
+    """返回 (是否占用总线名, 持有进程 PID 或 0)。"""
+    if not name:
+        return False, 0
+    if not _BUS_CACHE:
+        gio, glib, bus = _get_bus()
+        _BUS_CACHE.update({"gio": gio, "glib": glib, "bus": bus})
+    gio = _BUS_CACHE.get("gio")
+    glib = _BUS_CACHE.get("glib")
+    bus = _BUS_CACHE.get("bus")
+    if gio is None or bus is None:
+        return False, 0
+    try:
+        res = bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "NameHasOwner",
+            glib.Variant("(s)", (name,)), None, gio.DBusCallFlags.NONE, 600, None)
+        if not bool(res.unpack()[0]):
+            return False, 0
+    except Exception:
+        return False, 0
+    pid = 0
+    try:
+        res = bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "GetConnectionUnixProcessID",
+            glib.Variant("(s)", (name,)), None, gio.DBusCallFlags.NONE, 600, None)
+        pid = int(res.unpack()[0])
+        if pid <= 1:
+            pid = 0
+    except Exception:
+        pid = 0
+    return True, pid
+
+
+def _socket_ready(path, timeout=0.3):
+    s = None
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(path)
+        return True
+    except Exception:
+        return False
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _resolve_cmd(name):
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    for d in (os.path.join(HOME, ".local", "bin"), "/usr/bin", "/usr/local/bin"):
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return ""
+
+
+def check_services():
+    result = {}
+    for key, label, lock_path, markers, dbus_name in SERVICE_DEFS:
+        pid = _read_pid(lock_path)
+        cmd = _pid_cmdline(pid) if pid else ""
+        alive = _pid_alive(pid) and bool(cmd) and any(m in cmd for m in markers) if cmd else False
+        dbus_owned, dbus_pid = _dbus_owner(dbus_name) if dbus_name else (False, 0)
+        sock_ok = _socket_ready(PICKER_SOCK) if key == "picker" else False
+        running = alive or dbus_owned or sock_ok
+        detail = []
+        if alive:
+            detail.append("PID %d" % pid)
+        elif dbus_owned:
+            detail.append("D-Bus 已占用")
+            if dbus_pid:
+                detail.append("PID %d" % dbus_pid)
+        elif sock_ok:
+            detail.append("socket 就绪")
+        result[key] = {
+            "key": key,
+            "label": label,
+            "running": bool(running),
+            "pid": pid if alive else (dbus_pid if dbus_owned else 0),
+            "lock_pid": pid,
+            "dbus_owned": bool(dbus_owned),
+            "socket_ready": bool(sock_ok),
+            "detail": " / ".join(detail) if detail else "未运行",
+        }
+    all_ok = all(v["running"] for v in result.values())
+    return {"items": result, "all_running": bool(all_ok)}
+
+
+def check_env():
+    bins = {name: os.path.isfile(os.path.join(BIN_DIR, name)) and os.access(os.path.join(BIN_DIR, name), os.X_OK)
+            for name in BIN_NAMES}
+    wl_paste = _resolve_cmd("wl-paste")
+    wl_copy = _resolve_cmd("wl-copy")
+    clip_owner = os.path.join(BIN_DIR, "clipboard-history-clip-owner")
+    owner_ok = os.path.isfile(clip_owner) and os.access(clip_owner, os.X_OK)
+    wayland_ok = False
+    xtst_ok = False
+    try:
+        import ctypes
+        ctypes.CDLL("libwayland-client.so.0")
+        wayland_ok = True
+    except Exception:
+        wayland_ok = False
+    try:
+        import ctypes
+        ctypes.CDLL("libXtst.so.6")
+        xtst_ok = True
+    except Exception:
+        xtst_ok = False
+    xdotool = _resolve_cmd("xdotool")
+    autopaste_bin = os.path.join(BIN_DIR, "clipboard-history-autopaste")
+    autopaste_bin_ok = os.path.isfile(autopaste_bin) and os.access(autopaste_bin, os.X_OK)
+    return {
+        "bins": bins,
+        "wl_paste": wl_paste,
+        "wl_copy": wl_copy,
+        "clip_owner": clip_owner if owner_ok else "",
+        "multi_format": bool(owner_ok and wayland_ok and wl_paste and wl_copy),
+        "libwayland_client": wayland_ok,
+        "libxtst": xtst_ok,
+        "xdotool": xdotool,
+        "autopaste_bin": autopaste_bin if autopaste_bin_ok else "",
+        "autopaste_ok": bool(autopaste_bin_ok and (xtst_ok or xdotool)),
+    }
+
+
+def _disk_usage(base):
+    """返回数据目录所在分区的空间信息；目录尚未创建时向最近的已有父目录查询。"""
+    target = base
+    try:
+        while target and not os.path.exists(target):
+            parent = os.path.dirname(target)
+            if parent == target:
+                break
+            target = parent
+        u = shutil.disk_usage(target or HOME)
+        return {"total": u.total, "used": u.used, "free": u.free,
+                "min_free": DISK_MIN_FREE}
+    except Exception:
+        return None
+
+
+def _recent_write_failures(log_lines, window=WRITE_FAIL_WINDOW):
+    """从 repair.log 尾部摘出最近 window 秒内的 write-fail 记录。"""
+    now = time.time()
+    out = []
+    for line in log_lines:
+        if " write-fail " not in line:
+            continue
+        try:
+            ts = time.mktime(time.strptime(line[:19], "%Y-%m-%d %H:%M:%S"))
+        except Exception:
+            ts = now
+        if now - ts <= window:
+            out.append(line)
+    return out
+
+
+def _perm_warnings(db_info, snaps):
+    problems = []
+    try:
+        mode = os.stat(BASE).st_mode & 0o777
+        if mode != 0o700:
+            problems.append("数据目录权限为 %s（建议 0700）" % oct(mode))
+    except OSError:
+        pass
+    if db_info.get("exists") and db_info.get("mode"):
+        try:
+            if int(db_info["mode"], 8) & 0o077:
+                problems.append("数据库文件权限为 %s（建议 0600）" % db_info["mode"])
+        except ValueError:
+            pass
+    for s in snaps:
+        if s.get("exists") and s.get("mode"):
+            try:
+                if int(s["mode"], 8) & 0o077:
+                    problems.append("快照 %s 权限为 %s（建议 0600）" % (s["name"], s["mode"]))
+            except ValueError:
+                pass
+    for name in ("images", "thumbs"):
+        d = os.path.join(BASE, name)
+        if os.path.isdir(d):
+            try:
+                mode = os.stat(d).st_mode & 0o777
+                if mode != 0o700:
+                    problems.append("%s 目录权限为 %s（建议 0700）" % (name, oct(mode)))
+            except OSError:
+                pass
+    return problems
+
+
+def collect_report(with_services=True, mode="integrity"):
+    base = db.base_dir(BASE)
+    now = time.time()
+    db_info = db.inspect_db(base, mode=mode)
+    snap = db.inspect_snapshot(base, "snap", mode="quick")
+    snap_prev = db.inspect_snapshot(base, "snap.prev", mode="quick")
+    problems = []
+    if not db_info["exists"]:
+        problems.append("数据库不存在：%s" % db_info["path"])
+    elif db_info["ok"] is False:
+        problems.append("数据库完整性检查失败：%s" % db_info["message"])
+    elif db_info["ok"] is None:
+        problems.append("数据库暂时无法检查：%s" % db_info["message"])
+    if db_info["exists"] and db_info["ok"] is True and not db_info["schema_ok"]:
+        missing = ", ".join(db_info["missing_columns"]) or "history 表"
+        problems.append("数据库表结构不完整，缺少：%s" % missing)
+    if not snap["exists"]:
+        problems.append("尚无数据库快照（可运行 repair 生成）")
+    elif snap["ok"] is not True:
+        problems.append("当前快照不可用：%s" % snap["message"])
+    elif snap_prev["exists"] and snap_prev["ok"] is not True:
+        problems.append("上一代快照不可用：%s" % snap_prev["message"])
+    # 快照记录数落后于数据库且超过节流窗口，说明快照未及时刷新
+    if (snap["exists"] and snap["ok"] is True and snap.get("rows") is not None
+            and db_info["ok"] is True and db_info.get("counts")):
+        db_rows = db_info["counts"]["total"]
+        if snap["rows"] != db_rows:
+            age = now - (snap.get("mtime_ts") or 0)
+            if age > SNAPSHOT_STALE_SEC:
+                problems.append("快照数据落后：快照 %d 条，数据库 %d 条（快照已 %d 秒未刷新）"
+                                % (snap["rows"], db_rows, int(age)))
+    problems.extend(_perm_warnings(db_info, [snap, snap_prev]))
+    # 残留文件（超期未引用图片/缩略图与临时文件）
+    try:
+        stale_raw = db.scan_stale_files(base)
+    except Exception:
+        stale_raw = {"orphan_images": 0, "orphan_thumbs": 0, "stale_temps": 0,
+                     "unreadable": True}
+    stale = {k: stale_raw.get(k) for k in ("orphan_images", "orphan_thumbs",
+                                           "stale_temps", "unreadable")}
+    if stale["orphan_images"] or stale["orphan_thumbs"] or stale["stale_temps"]:
+        problems.append("发现残留文件：未引用图片 %d、未引用缩略图 %d、超期临时文件 %d（运行 repair 或重启后台服务可清理）"
+                        % (stale["orphan_images"], stale["orphan_thumbs"],
+                           stale["stale_temps"]))
+    disk = _disk_usage(base)
+    if disk and disk["free"] < disk["min_free"]:
+        problems.append("数据分区剩余空间不足：%s（建议至少 %s）"
+                        % (_fmt_size(disk["free"]), _fmt_size(disk["min_free"])))
+    thumb_cache = db.thumb_cache_stats(base)
+    if thumb_cache["bytes"] > thumb_cache["limit"]:
+        problems.append("缩略图缓存超出上限：%s（上限 %s，可运行 repair 或重启后台服务清理）"
+                        % (_fmt_size(thumb_cache["bytes"]), _fmt_size(thumb_cache["limit"])))
+    services = check_services() if with_services else None
+    if services:
+        for item in services["items"].values():
+            if not item["running"]:
+                problems.append("%s未运行" % item["label"])
+    env = check_env()
+    if not env["wl_paste"] or not env["wl_copy"]:
+        problems.append("未找到 wl-paste / wl-copy（wl-clipboard）")
+    if not env["autopaste_bin"]:
+        problems.append("缺少自动粘贴组件 clipboard-history-autopaste")
+    elif not (env["libxtst"] or env["xdotool"]):
+        problems.append("自动粘贴依赖缺失：未找到 libXtst.so.6 与 xdotool")
+    log_lines = db.read_log_tail(base, 80)
+    write_failures = _recent_write_failures(log_lines)
+    if write_failures:
+        last_msg = write_failures[-1]
+        parts = last_msg.split(" ", 3)
+        if len(parts) == 4:
+            last_msg = parts[3]
+        problems.append("最近 1 小时内剪贴板历史写入失败 %d 次（最近：%s）"
+                        % (len(write_failures), last_msg[:160]))
+    return {
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "base": base,
+        "db": db_info,
+        "snapshots": {"snap": snap, "snap.prev": snap_prev},
+        "corrupt_backups": db.list_corrupt_backups(base),
+        "repair_log": log_lines[-6:],
+        "stale_files": stale,
+        "thumb_cache": thumb_cache,
+        "disk": disk,
+        "write_failures_recent": len(write_failures),
+        "services": services,
+        "env": env,
+        "problems": problems,
+        "ok": not problems,
+        "issues": problems,
+    }
+
+
+def _fmt_size(n):
+    try:
+        n = int(n or 0)
+    except Exception:
+        return "?"
+    if n < 1024:
+        return "%d B" % n
+    if n < 1024 * 1024:
+        return "%.1f KB" % (n / 1024.0)
+    return "%.2f MB" % (n / 1048576.0)
+
+
+def render_status(rep):
+    out = []
+    out.append("剪贴板历史诊断报告  (%s)" % rep["time"])
+    out.append("数据目录: %s" % rep["base"])
+    disk = rep.get("disk")
+    if disk:
+        out.append("数据分区剩余: %s / 共 %s（告警阈值 %s）" % (
+            _fmt_size(disk["free"]), _fmt_size(disk["total"]), _fmt_size(disk["min_free"])))
+    sf = rep.get("stale_files") or {}
+    stale_total = (sf.get("orphan_images", 0) + sf.get("orphan_thumbs", 0)
+                   + sf.get("stale_temps", 0))
+    if stale_total:
+        out.append("残留文件: 未引用图片 %d，未引用缩略图 %d，超期临时文件 %d%s" % (
+            sf.get("orphan_images", 0), sf.get("orphan_thumbs", 0), sf.get("stale_temps", 0),
+            "（数据库不可读，已跳过图片判定）" if sf.get("unreadable") else ""))
+    else:
+        out.append("残留文件: 无")
+    tc = rep.get("thumb_cache") or {}
+    if tc:
+        out.append("缩略图缓存: %d 个，%s / 上限 %s" % (
+            tc.get("files", 0), _fmt_size(tc.get("bytes", 0)), _fmt_size(tc.get("limit", 0))))
+    if rep.get("write_failures_recent"):
+        out.append("最近 1 小时写入失败: %d 次" % rep["write_failures_recent"])
+    dbi = rep["db"]
+    out.append("")
+    out.append("[数据库]")
+    if not dbi["exists"]:
+        out.append("  状态: 不存在")
+    else:
+        ok = dbi["ok"]
+        state = "正常" if ok is True else ("损坏" if ok is False else "无法检查")
+        out.append("  状态: %s（%s）" % (state, dbi["message"]))
+        out.append("  文件: %s  %s  权限 %s" % (dbi["path"], _fmt_size(dbi["size"]), dbi["mode"] or "?"))
+        if dbi["schema_ok"]:
+            out.append("  表结构: 完整")
+        else:
+            out.append("  表结构: 不完整（缺少 %s）" % (", ".join(dbi["missing_columns"]) or "history 表"))
+        if dbi["counts"]:
+            c = dbi["counts"]
+            out.append("  记录: 共 %d 条（文本 %d，其中富文本 %d；图片 %d；文件 %d）"
+                       % (c["total"], c["text"], c["rich"], c["image"], c["files"]))
+        if dbi["wal_sizes"]:
+            out.append("  附属文件: %s" % ", ".join(
+                "%s=%s" % (k, _fmt_size(v)) for k, v in dbi["wal_sizes"].items()))
+    out.append("")
+    out.append("[快照]")
+    for key in ("snap", "snap.prev"):
+        s = rep["snapshots"][key]
+        if not s["exists"]:
+            out.append("  %s: 不存在" % s["name"])
+        else:
+            st = "校验通过" if s["ok"] is True else ("损坏（%s）" % s["message"])
+            extra = "，%s 条记录" % s["rows"] if s.get("rows") is not None else ""
+            out.append("  %s: %s  %s  %s  权限 %s%s" % (
+                s["name"], st, _fmt_size(s["size"]), s["mtime"] or "-", s["mode"] or "?", extra))
+    cb = rep["corrupt_backups"]
+    if cb:
+        out.append("  已隔离的损坏库: %d 份（最近：%s）" % (len(cb), cb[0]["name"]))
+    else:
+        out.append("  已隔离的损坏库: 无")
+    if rep["repair_log"]:
+        out.append("  最近修复日志:")
+        for line in rep["repair_log"]:
+            out.append("    %s" % line)
+    else:
+        out.append("  修复日志: 暂无")
+    out.append("")
+    env = rep["env"]
+    out.append("[依赖与文件]")
+    out.append("  wl-paste: %s" % (env["wl_paste"] or "未找到"))
+    out.append("  wl-copy: %s" % (env["wl_copy"] or "未找到"))
+    out.append("  libwayland-client: %s；多格式剪贴板（clip-owner）: %s" % (
+        "可用" if env["libwayland_client"] else "不可用",
+        "可用" if env["multi_format"] else "不可用"))
+    out.append("  libXtst: %s；xdotool: %s；自动粘贴（autopaste）: %s" % (
+        "可用" if env["libxtst"] else "不可用",
+        env["xdotool"] or "未找到",
+        "可用" if env["autopaste_ok"] else "不可用"))
+    missing_bins = [k for k, v in env["bins"].items() if not v]
+    if missing_bins:
+        out.append("  缺少已安装程序: %s" % ", ".join(missing_bins))
+    else:
+        out.append("  已安装程序: 完整")
+    if rep["services"]:
+        out.append("")
+        out.append("[服务]")
+        for item in rep["services"]["items"].values():
+            out.append("  %s: %s（%s）" % (
+                item["label"], "运行中" if item["running"] else "未运行", item["detail"]))
+    out.append("")
+    if rep["problems"]:
+        out.append("[发现的问题]")
+        for p in rep["problems"]:
+            out.append("  - %s" % p)
+        out.append("")
+        out.append("结论: 发现 %d 个问题" % len(rep["problems"]))
+    else:
+        out.append("结论: 全部正常")
+    return "\n".join(out)
+
+
+def _print_repair(result, rep):
+    print("数据库自检与修复")
+    print("  处理结果: %s" % result.get("message", ""))
+    if result.get("quarantine"):
+        print("  损坏库已隔离: %s" % result["quarantine"])
+    if result.get("source"):
+        print("  恢复来源: %s" % result["source"])
+    dbi = rep["db"]
+    if dbi["exists"]:
+        print("  当前状态: %s（%s）" % (
+            "正常" if dbi["ok"] is True else ("损坏" if dbi["ok"] is False else "无法检查"),
+            dbi["message"]))
+        if dbi["counts"]:
+            c = dbi["counts"]
+            print("  记录: 共 %d 条（文本 %d，其中富文本 %d；图片 %d；文件 %d）"
+                  % (c["total"], c["text"], c["rich"], c["image"], c["files"]))
+    snap = rep["snapshots"]["snap"]
+    if snap["exists"]:
+        print("  快照: %s（%s，%s%s）" % (
+            "正常" if snap["ok"] is True else "异常", snap["mtime"] or "-", _fmt_size(snap["size"]),
+            "，%s 条记录" % snap["rows"] if snap.get("rows") is not None else ""))
+    else:
+        print("  快照: 不存在")
+    if rep["problems"]:
+        print("  剩余问题:")
+        for p in rep["problems"]:
+            print("    - %s" % p)
+    cleaned = rep.get("cleanup") or {}
+    if cleaned.get("removed"):
+        print("  已清理超期残留文件: %d 个" % cleaned["removed"])
+    thumbs_cleaned = (cleaned.get("thumbs") or {}).get("removed", 0)
+    if thumbs_cleaned:
+        print("  已淘汰超限缩略图缓存: %d 个" % thumbs_cleaned)
+
+
+def _fatal(as_json, action, exc):
+    """异常兜底：不输出 traceback，文本/JSON 方式给出简洁错误并以 1 退出。"""
+    detail = str(exc).strip() or exc.__class__.__name__
+    msg = "%s失败：%s" % (action, detail)
+    if as_json:
+        print(json.dumps({
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "ok": False,
+            "error": detail,
+            "problems": [msg],
+        }, ensure_ascii=False, indent=1))
+    else:
+        print(msg, file=sys.stderr)
+    return 1
+
+
+def cmd_status(as_json):
+    try:
+        rep = collect_report(with_services=True, mode="integrity")
+        if as_json:
+            print(json.dumps(rep, ensure_ascii=False, indent=1))
+        else:
+            print(render_status(rep))
+        return 0 if rep["ok"] else 1
+    except Exception as exc:
+        return _fatal(as_json, "诊断", exc)
+
+
+def cmd_repair(as_json):
+    try:
+        res = db.ensure_db_healthy(BASE, create_snapshot=True, mode="integrity")
+        try:
+            cleaned = db.cleanup_stale_files(BASE)
+        except Exception as exc:
+            cleaned = {"removed": 0, "error": str(exc)[:200]}
+        try:
+            cleaned["thumbs"] = db.enforce_thumb_cache_limit(BASE)
+        except Exception as exc:
+            cleaned["thumbs"] = {"removed": 0, "error": str(exc)[:200]}
+        # repair 只以数据库与快照是否可用为准，不强求服务正在运行
+        rep = collect_report(with_services=False, mode="integrity")
+        db_ok = (rep["db"]["exists"] and rep["db"]["ok"] is True and rep["db"]["schema_ok"]
+                 and rep["snapshots"]["snap"]["exists"] and rep["snapshots"]["snap"]["ok"] is True)
+        rep["result"] = res
+        rep["cleanup"] = cleaned
+        rep["ok"] = bool(db_ok)
+        if as_json:
+            print(json.dumps(rep, ensure_ascii=False, indent=1))
+        else:
+            _print_repair(res, rep)
+        return 0 if db_ok else 1
+    except Exception as exc:
+        return _fatal(as_json, "修复", exc)
+
+
+def cmd_ensure(as_json, no_start=False):
+    try:
+        res = db.ensure_db_healthy(BASE, create_snapshot=True, mode="integrity")
+        try:
+            cleaned = db.cleanup_stale_files(BASE)
+        except Exception as exc:
+            cleaned = {"removed": 0, "error": str(exc)[:200]}
+        try:
+            cleaned["thumbs"] = db.enforce_thumb_cache_limit(BASE)
+        except Exception as exc:
+            cleaned["thumbs"] = {"removed": 0, "error": str(exc)[:200]}
+        restart = {"attempted": False, "rc": None, "out": "", "err": "", "reason": ""}
+        services = check_services()
+        if not services["all_running"] and not no_start:
+            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                restart["reason"] = "未检测到图形会话（DISPLAY/WAYLAND_DISPLAY）"
+            elif not (os.path.isfile(RELOAD_BIN) and os.access(RELOAD_BIN, os.X_OK)):
+                restart["reason"] = "未找到可执行文件 %s" % RELOAD_BIN
+            else:
+                restart["attempted"] = True
+                try:
+                    p = subprocess.run(
+                        [RELOAD_BIN, "--start"],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12)
+                    restart["rc"] = p.returncode
+                    restart["out"] = p.stdout.decode("utf-8", "replace").strip()
+                    restart["err"] = p.stderr.decode("utf-8", "replace").strip()
+                except Exception as exc:
+                    restart["rc"] = -1
+                    restart["err"] = str(exc)
+            services = check_services()
+        rep = collect_report(with_services=False, mode="quick")
+        # repair 模式下快照已刷新，这里用已有诊断结果
+        missing_services = [v["label"] for v in services["items"].values() if not v["running"]]
+        db_ok = (rep["db"]["exists"] and rep["db"]["ok"] is True and rep["db"]["schema_ok"]
+                 and rep["snapshots"]["snap"]["exists"] and rep["snapshots"]["snap"]["ok"] is True)
+        svc_ok = services["all_running"] or no_start
+        problems = list(rep["problems"])
+        if not db_ok and not any(("数据库" in p or "快照" in p) for p in problems):
+            problems.append("数据库或快照仍不可用")
+        if not svc_ok:
+            problems.extend("%s未运行" % x for x in missing_services)
+        if restart["attempted"] and not services["all_running"]:
+            problems.append("已尝试启动服务但仍未全部就绪")
+        rep["result"] = res
+        rep["restart"] = restart
+        rep["cleanup"] = cleaned
+        rep["ok"] = not problems
+        rep["problems"] = problems
+        rep["issues"] = problems
+        rep["services"] = services
+        if as_json:
+            print(json.dumps(rep, ensure_ascii=False, indent=1))
+        else:
+            print("自愈检查")
+            print("  数据库: %s" % res.get("message", ""))
+            if res.get("quarantine"):
+                print("  损坏库隔离: %s" % res["quarantine"])
+            snap = rep["snapshots"]["snap"]
+            print("  快照: %s" % ("正常" if snap.get("ok") is True else "异常/缺失"))
+            if cleaned.get("removed"):
+                print("  已清理超期残留文件: %d 个" % cleaned["removed"])
+            if (cleaned.get("thumbs") or {}).get("removed"):
+                print("  已淘汰缩略图缓存: %d 个" % cleaned["thumbs"]["removed"])
+            if no_start:
+                for item in services["items"].values():
+                    print("  %s: %s（%s）" % (item["label"], "运行中" if item["running"] else "未运行", item["detail"]))
+            else:
+                if restart["attempted"]:
+                    print("  已尝试拉起缺失服务: %s" % (
+                        restart["out"].splitlines()[-1] if restart["out"] else (restart["err"] or "无输出")))
+                for item in services["items"].values():
+                    print("  %s: %s（%s）" % (item["label"], "运行中" if item["running"] else "未运行", item["detail"]))
+                if restart.get("reason"):
+                    print("  未尝试拉起服务: %s" % restart["reason"])
+            if problems:
+                print("  问题:")
+                for p in problems:
+                    print("    - %s" % p)
+                print("结论: 仍有 %d 个问题" % len(problems))
+            else:
+                print("结论: 系统正常")
+        return 0 if rep["ok"] else 1
+    except Exception as exc:
+        return _fatal(as_json, "自愈检查", exc)
+
+
+def usage():
+    print(
+        "用法: clipboard-history-doctor [status|repair|ensure] [选项]\n"
+        "  status（默认）  查看数据库完整性、快照、修复日志、依赖、磁盘、残留文件与服务状态\n"
+        "  repair          自检数据库：损坏则隔离并从快照恢复，刷新快照并清理超期残留文件\n"
+        "  ensure          自检/修复数据库、清理残留，并确保后台/同步服务与常驻面板运行\n"
+        "  --json          以 JSON 输出完整诊断结果\n"
+        "  --no-start      ensure 时仅自检数据库，不尝试启动缺失服务\n"
+        "  -h, --help      显示帮助"
+    )
+
+
+def main():
+    cmd = ""
+    as_json = False
+    no_start = False
+    for arg in sys.argv[1:]:
+        if arg in ("-h", "--help"):
+            usage()
+            return 0
+        if arg == "--json":
+            as_json = True
+        elif arg == "--no-start":
+            no_start = True
+        elif arg in ("status", "check", "repair", "ensure") and not cmd:
+            cmd = "status" if arg == "check" else arg
+        else:
+            print("未知参数或重复命令: %s" % arg, file=sys.stderr)
+            usage()
+            return 2
+    if not cmd:
+        cmd = "status"
+    try:
+        if cmd == "status":
+            return cmd_status(as_json)
+        if cmd == "repair":
+            return cmd_repair(as_json)
+        return cmd_ensure(as_json, no_start=no_start)
+    except Exception as exc:
+        return _fatal(as_json, "诊断", exc)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,764 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""剪贴板历史后台服务：监听 Wayland 剪贴板变化并记录到本地 SQLite。
+
+支持文本（含富文本 HTML 原格式）、图片（image/png 等）与文件（text/uri-list）。
+"""
+
+import os
+import sys
+import time
+import fcntl
+import signal
+import hashlib
+import sqlite3
+import subprocess
+
+os.umask(0o077)
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import clipboard_history_db as hdb
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".local", "share", "clipboard-history")
+DB_PATH = os.path.join(BASE, "history.db")
+LOCK_PATH = os.path.join(BASE, "daemon.lock")
+IMG_DIR = os.path.join(BASE, "images")
+THUMB_DIR = os.path.join(BASE, "thumbs")
+THUMB_W, THUMB_H = 132, 48  # 与面板列表缩略图尺寸保持一致
+
+
+def _resolve_cmd(name, env_var=None):
+    if env_var:
+        v = os.environ.get(env_var)
+        if v:
+            return v
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    for base in (os.path.join(HOME, ".local", "bin"), "/usr/bin", "/usr/local/bin"):
+        p = os.path.join(base, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return os.path.join(HOME, ".local", "bin", name)
+
+
+WL_PASTE = _resolve_cmd("wl-paste", "CLIPBOARD_HISTORY_WL_PASTE")
+PYTHON_BIN = os.environ.get("CLIPBOARD_HISTORY_PYTHON") or (
+    "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+)
+
+MAX_BYTES = 256 * 1024      # 单条文本上限 256KB
+MAX_HTML_BYTES = 512 * 1024  # 富文本 HTML 原格式上限 512KB
+MAX_IMAGE_BYTES = 24 * 1024 * 1024  # 单张图片上限 24MB
+MAX_ITEMS = 500             # 历史上限 500 条
+MIN_LEN = 1
+PLAIN_MIMES = ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain")
+LIST_TYPES_TIMEOUT = 2.0    # 读取类型列表只需元数据，超时不宜过长
+PASTE_TIMEOUT = 4.0
+IMAGE_PASTE_TIMEOUT = 6.0
+
+IMAGE_TYPES = ("image/png", "image/bmp", "image/jpeg", "image/tiff",
+               "image/webp", "image/gif")
+MIME_EXT = {
+    "image/png": ".png", "image/bmp": ".bmp", "image/jpeg": ".jpg",
+    "image/tiff": ".tiff", "image/webp": ".webp", "image/gif": ".gif",
+}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS history (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    hash       TEXT NOT NULL UNIQUE,
+    content    TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    used_at    INTEGER NOT NULL,
+    use_count  INTEGER NOT NULL DEFAULT 1,
+    pinned     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_history_used_at ON history(used_at DESC, id DESC);
+"""
+
+
+def connect(path=DB_PATH, readonly=False, init=False):
+    if readonly:
+        con = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=2.0)
+        con.execute("PRAGMA busy_timeout=3000")
+        return con
+    con = sqlite3.connect(path, timeout=5.0)
+    con.execute("PRAGMA busy_timeout=3000")
+    if init:
+        con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
+    return con
+
+
+def _secure_dir(path):
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _secure_files(path):
+    try:
+        for name in os.listdir(path):
+            fp = os.path.join(path, name)
+            try:
+                if os.path.isfile(fp) and not os.path.islink(fp):
+                    os.chmod(fp, 0o600)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _thumb_path_for(image_path):
+    base = os.path.splitext(os.path.basename(image_path or ""))[0]
+    return os.path.join(THUMB_DIR, base + ".png") if base else ""
+
+
+_GDKPIXBUF = None
+
+
+def _get_pixbuf():
+    """延迟加载 GdkPixbuf，仅生成缩略图时需要。"""
+    global _GDKPIXBUF
+    if _GDKPIXBUF is None:
+        try:
+            dp = "/usr/lib/python3/dist-packages"
+            if dp not in sys.path:
+                sys.path.insert(0, dp)
+            import gi
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import GdkPixbuf
+            _GDKPIXBUF = GdkPixbuf
+        except Exception:
+            _GDKPIXBUF = False
+    return _GDKPIXBUF or None
+
+
+def _make_thumb(image_path):
+    """后台记录图片时即生成列表缩略图缓存，避免面板首次展示时在 UI 线程解码原图。"""
+    tp = _thumb_path_for(image_path)
+    if not tp:
+        return
+    try:
+        if os.path.isfile(tp) and os.path.getsize(tp) > 0:
+            return
+    except OSError:
+        pass
+    pb = _get_pixbuf()
+    if pb is None:
+        return
+    tmp = None
+    try:
+        _secure_dir(THUMB_DIR)
+        thumb = pb.Pixbuf.new_from_file_at_scale(image_path, THUMB_W, THUMB_H, True)
+        tmp = "%s.tmp.%d" % (tp, os.getpid())
+        thumb.savev(tmp, "png", [], [])
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, tp)
+        try:
+            hdb.enforce_thumb_cache_limit(BASE)
+        except Exception:
+            pass
+    except Exception:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _image_dimensions(data):
+    """只解析图片头部获取宽高（PNG/JPEG/GIF/BMP/WebP），避免为展示尺寸完整解码整张图。"""
+    if not data:
+        return None
+    try:
+        n = len(data)
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and n >= 24:
+            w = int.from_bytes(data[16:20], "big")
+            h = int.from_bytes(data[20:24], "big")
+            if w > 0 and h > 0:
+                return w, h
+            return None
+        if data[:6] in (b"GIF87a", b"GIF89a") and n >= 10:
+            w = int.from_bytes(data[6:8], "little")
+            h = int.from_bytes(data[8:10], "little")
+            if w > 0 and h > 0:
+                return w, h
+            return None
+        if data[:2] == b"BM" and n >= 26:
+            w = abs(int.from_bytes(data[18:22], "little", signed=True))
+            h = abs(int.from_bytes(data[22:26], "little", signed=True))
+            if w > 0 and h > 0:
+                return w, h
+            return None
+        if data[:3] == b"\xff\xd8\xff":
+            i = 2
+            while i + 9 <= n:
+                if data[i] != 0xFF:
+                    i += 1
+                    continue
+                while i < n and data[i] == 0xFF:
+                    i += 1
+                if i >= n:
+                    break
+                marker = data[i]
+                i += 1
+                if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                    continue
+                if marker in (0xD9, 0xDA):
+                    break
+                if i + 2 > n:
+                    break
+                seglen = int.from_bytes(data[i:i + 2], "big")
+                if seglen < 2:
+                    break
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                              0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    if i + 7 <= n:
+                        h = int.from_bytes(data[i + 3:i + 5], "big")
+                        w = int.from_bytes(data[i + 5:i + 7], "big")
+                        if w > 0 and h > 0:
+                            return w, h
+                    return None
+                i += seglen
+            return None
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            chunk = data[12:16]
+            if chunk == b"VP8X" and n >= 30:
+                w = 1 + int.from_bytes(data[24:27], "little")
+                h = 1 + int.from_bytes(data[27:30], "little")
+                if w > 0 and h > 0:
+                    return w, h
+            elif chunk == b"VP8 " and n >= 30 and data[23:26] == b"\x9d\x01\x2a":
+                w = int.from_bytes(data[26:28], "little") & 0x3FFF
+                h = int.from_bytes(data[28:30], "little") & 0x3FFF
+                if w > 0 and h > 0:
+                    return w, h
+            elif chunk == b"VP8L" and n >= 25 and data[20] == 0x2F:
+                b = int.from_bytes(data[21:25], "little")
+                w = (b & 0x3FFF) + 1
+                h = ((b >> 14) & 0x3FFF) + 1
+                if w > 0 and h > 0:
+                    return w, h
+            return None
+    except Exception:
+        pass
+    return None
+
+
+def _remove_image_file(image_path):
+    """只清理历史图片目录内的文件，避免异常 payload 路径误删其它文件。"""
+    if not image_path:
+        return
+    try:
+        root = os.path.realpath(IMG_DIR)
+        target = os.path.realpath(image_path)
+        if target.startswith(root + os.sep) and (os.path.isfile(target) or os.path.islink(target)):
+            os.remove(target)
+    except OSError:
+        pass
+
+
+def _remove_thumb_for(image_path):
+    tp = _thumb_path_for(image_path)
+    if not tp:
+        return
+    try:
+        root = os.path.realpath(THUMB_DIR)
+        target = os.path.realpath(tp)
+        if target.startswith(root + os.sep) and (os.path.isfile(target) or os.path.islink(target)):
+            os.remove(target)
+    except OSError:
+        pass
+
+
+def _cleanup_orphan_thumbs():
+    """清理数据库已不再引用的缩略图缓存（只清理 THUMB_DIR 内文件）。"""
+    try:
+        con = connect(readonly=True)
+        try:
+            rows = con.execute(
+                "SELECT payload FROM history WHERE kind='image' AND payload IS NOT NULL"
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return
+    keep = set()
+    for (payload,) in rows:
+        tp = _thumb_path_for(payload)
+        if tp:
+            keep.add(os.path.basename(tp))
+    try:
+        names = os.listdir(THUMB_DIR)
+    except OSError:
+        return
+    for name in names:
+        if name in keep:
+            continue
+        path = os.path.join(THUMB_DIR, name)
+        try:
+            if os.path.isfile(path) or os.path.islink(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def init_db():
+    """初始化/自检数据库：损坏时隔离并从快照恢复，旧库自动补列，随后刷新快照。"""
+    _secure_dir(BASE)
+    _secure_dir(IMG_DIR)
+    _secure_dir(THUMB_DIR)
+    try:
+        hdb.ensure_db_healthy(BASE, create_snapshot=True, mode="quick")
+    except Exception:
+        # 极端情况下（如磁盘只读/权限问题）退回最小建库流程，避免后台服务直接退出
+        try:
+            con = connect(init=True)
+            try:
+                con.executescript(SCHEMA)
+                con.commit()
+            finally:
+                con.close()
+            os.chmod(DB_PATH, 0o600)
+        except Exception:
+            pass
+    _secure_files(IMG_DIR)
+    _secure_files(THUMB_DIR)
+    _cleanup_orphan_thumbs()
+    try:
+        hdb.enforce_thumb_cache_limit(BASE)
+    except Exception:
+        pass
+    try:
+        hdb.cleanup_stale_files(BASE)
+    except Exception:
+        pass
+
+
+def _log_write_failure(kind, exc):
+    """记录剪贴板历史写入失败，供 doctor 与 repair.log 排查（日志自身失败不影响主流程）。"""
+    try:
+        detail = str(exc).strip() or exc.__class__.__name__
+        msg = "%s 类型写入失败：%s" % (kind or "text", detail)
+        if len(msg) > 300:
+            msg = msg[:300] + "…"
+        hdb.log_event(BASE, "write-fail", msg)
+    except Exception:
+        pass
+
+
+def record(kind, raw, content, payload=None, mime=None, html=None):
+    """写入或更新一条历史。raw 为去重用原始字节；文本可附带 html 保存富文本原格式。
+
+    遇到数据库损坏类错误时自动隔离损坏库并从快照恢复后重试一次；
+    写入成功后按需刷新快照。发生其它 SQLite 错误（如锁等待超时）时不崩溃。
+    """
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", "strict")
+    digest = hashlib.sha256(kind.encode("ascii") + b"\x00" + raw).hexdigest()
+    now = int(time.time() * 1000)
+
+    def _write():
+        evict_images = []
+        con = connect()
+        try:
+            con.execute(
+                "INSERT INTO history(hash, content, created_at, used_at, use_count, kind, payload, mime, html) "
+                "VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?) "
+                "ON CONFLICT(hash) DO UPDATE SET used_at=excluded.used_at, "
+                "use_count=use_count+1, content=excluded.content, "
+                "payload=excluded.payload, mime=excluded.mime, html=excluded.html",
+                (digest, content, now, now, kind, payload, mime, html),
+            )
+            total = con.execute("SELECT COUNT(*) FROM history").fetchone()[0]
+            if total > MAX_ITEMS:
+                overflow = total - MAX_ITEMS
+                # 淘汰最久未使用的普通记录；置顶记录最后才淘汰
+                rows = con.execute(
+                    "SELECT id, kind, payload FROM history "
+                    "ORDER BY COALESCE(pinned, 0) ASC, used_at ASC, id ASC LIMIT ?",
+                    (overflow,),
+                ).fetchall()
+                for rid, rkind, rpayload in rows:
+                    con.execute("DELETE FROM history WHERE id=?", (rid,))
+                    if rkind == "image" and rpayload:
+                        evict_images.append(rpayload)
+            con.commit()
+        finally:
+            try:
+                con.close()
+            except Exception:
+                pass
+        # 提交成功后再删除被淘汰记录的图片/缩略图，避免回滚或恢复后记录仍在而文件已被删
+        for img in evict_images:
+            _remove_image_file(img)
+            _remove_thumb_for(img)
+
+    try:
+        try:
+            _write()
+        except sqlite3.DatabaseError as exc:
+            if not hdb.is_corrupt_error(exc):
+                raise
+            try:
+                hdb.recover_db(BASE, reason="写入历史时发现数据库损坏：%s" % exc)
+            except Exception as rex:
+                _log_write_failure(kind, rex)
+                return False
+            _write()
+    except Exception as exc:
+        _log_write_failure(kind, exc)
+        return False
+    try:
+        hdb.maybe_snapshot(BASE)
+    except Exception:
+        pass
+    return True
+
+
+def paste_bytes(mime, timeout=PASTE_TIMEOUT):
+    try:
+        p = subprocess.run(
+            [WL_PASTE, "--no-newline", "--type", mime],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+        )
+        if p.returncode == 0:
+            return p.stdout
+    except Exception:
+        pass
+    return b""
+
+
+def list_types(timeout=LIST_TYPES_TIMEOUT):
+    try:
+        p = subprocess.run(
+            [WL_PASTE, "--list-types"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+        )
+        if p.returncode == 0:
+            return [x.strip() for x in p.stdout.decode("utf-8", "replace").splitlines() if x.strip()]
+    except Exception:
+        pass
+    return []
+
+
+MAGIC = {
+    "image/png": b"\x89PNG\r\n\x1a\n",
+    "image/jpeg": b"\xff\xd8\xff",
+    "image/gif": b"GIF8",
+    "image/bmp": b"BM",
+    "image/webp": b"RIFF",
+    "image/tiff": b"II*\x00",
+}
+
+
+def _image_stdin_usable(mime, data):
+    """判断 watch 传入的 stdin 是否就是指定类型的完整图片（避免再派生 wl-paste 重读）。"""
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        return False
+    magic = MAGIC.get(mime)
+    if not magic or not data.startswith(magic):
+        return False
+    return _image_dimensions(data) is not None
+
+
+def _quick_image_mime(data):
+    """PNG/JPEG 魔数含非 UTF-8 字节，可跳过 list-types 直接识别（省去两次子进程）。"""
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        return ""
+    for mime in ("image/png", "image/jpeg"):
+        if data.startswith(MAGIC[mime]) and _image_dimensions(data) is not None:
+            return mime
+    return ""
+
+
+def _looks_like_uri_list(data):
+    """保守判断 stdin 是否为 text/uri-list（每行需带 URI scheme）。"""
+    if not data or b"\x00" in data:
+        return False
+    try:
+        s = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    lines = [x.strip() for x in s.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+             if x.strip() and not x.strip().startswith("#")]
+    if not lines:
+        return False
+    for ln in lines:
+        if "://" not in ln and not ln.startswith("file:"):
+            return False
+    return True
+
+
+def _looks_like_html(text):
+    """判断 clipboard watch 的默认内容是否为 HTML 源码（如 <div>、</b>、<!--）。"""
+    s = (text or "").lstrip()
+    if not s.startswith("<"):
+        return False
+    low = s[:128].lower()
+    if low.startswith(("<!--", "<!doctype", "<![cdata[")):
+        return True
+    if low.startswith("</"):
+        return len(low) > 2 and low[2].isalpha()
+    if len(low) > 1 and low[1].isalpha():
+        j = 1
+        while j < len(low) and (low[j].isalnum() or low[j] in "-_"):
+            j += 1
+        return j < len(low) and low[j] in " \t\r\n>/"
+    return False
+
+
+def _html_stdin_usable(text):
+    """stdin 当作 HTML 原文复用的额外校验：需有闭合标签或完整文档头。"""
+    low = (text or "").lstrip()[:256].lower()
+    return ("</" in text) or low.startswith(("<!doctype", "<html", "<body", "<head", "<meta", "<!--"))
+
+
+def handle_image(types, stdin_data):
+    mime = next((t for t in IMAGE_TYPES if t in types), None)
+    if mime is None:
+        mime = next((t for t in types if t.startswith("image/")), None)
+    if mime is None:
+        return False
+    # stdin 已是该类型的有效图片时直接复用，否则按明确类型重读（watch 默认类型未必匹配）
+    if _image_stdin_usable(mime, stdin_data):
+        data = stdin_data
+    else:
+        data = paste_bytes(mime, timeout=IMAGE_PASTE_TIMEOUT)
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        return False
+    magic = MAGIC.get(mime)
+    if magic and not data.startswith(magic):
+        return False
+    digest = hashlib.sha256(data).hexdigest()
+    ext = MIME_EXT.get(mime, ".png")
+    path = os.path.join(IMG_DIR, digest + ext)
+    if not os.path.exists(path):
+        tmp = path + ".tmp.%d" % os.getpid()
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return False
+    else:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    # 只解析图片头部获取尺寸，不完整解码；同时在后台顺手生成缩略图缓存
+    label = "[图片]"
+    dims = _image_dimensions(data)
+    if dims is not None:
+        label = "[图片 %d×%d]" % dims
+    _make_thumb(path)
+    record("image", data, label, payload=path, mime=mime)
+    return True
+
+
+def handle_files(types, stdin_data):
+    # 优先复用 stdin（已是合法 uri-list 时省去一次 wl-paste）；否则按明确类型重读
+    if _looks_like_uri_list(stdin_data):
+        raw = stdin_data
+    else:
+        raw = paste_bytes("text/uri-list", timeout=PASTE_TIMEOUT) if "text/uri-list" in types else b""
+    if not raw:
+        raw = stdin_data
+    if not raw:
+        return False
+    raw = raw.rstrip(b"\x00").strip()
+    if not raw:
+        return False
+    lines = [x.strip() for x in raw.decode("utf-8", "replace").splitlines() if x.strip() and not x.startswith("#")]
+    names = []
+    for line in lines:
+        try:
+            from urllib.parse import unquote, urlparse
+            u = urlparse(line)
+            name = os.path.basename(unquote(u.path)) if u.scheme == "file" else line
+        except Exception:
+            name = line
+        if name:
+            names.append(name)
+    content = "[文件 %d 个] %s" % (len(names), ", ".join(names[:6]))
+    if len(names) > 6:
+        content += " …"
+    record("files", raw, content, payload=raw.decode("utf-8", "replace"), mime="text/uri-list")
+    return True
+
+
+def do_record():
+    """由 wl-paste --watch 调用，剪贴板内容从 stdin 传入。"""
+    if not os.path.exists(DB_PATH):
+        init_db()
+    try:
+        data = sys.stdin.buffer.read(MAX_IMAGE_BYTES + 1)
+    except Exception:
+        return 1
+    # PNG/JPEG 可直接识别，跳过 list-types 与按类型重读（0 个 wl-paste 探测子进程）
+    quick_mime = _quick_image_mime(data)
+    if quick_mime:
+        handle_image([quick_mime], data)
+        return 0
+    types = list_types()
+
+    if any(t.startswith("image/") for t in types):
+        if handle_image(types, data):
+            return 0
+        return 0
+
+    if "text/uri-list" in types:
+        handle_files(types, data)
+        return 0
+
+    rich = "text/html" in types
+    html_from_stdin = None
+    if rich:
+        # 尽量复用 watch 传入的 stdin，避免为每种格式再派生 wl-paste 子进程
+        plain = None
+        try:
+            s = data.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            s = None
+        if s and s.strip():
+            if _looks_like_html(s):
+                if len(data) <= MAX_HTML_BYTES and _html_stdin_usable(s):
+                    html_from_stdin = s
+            elif any(pm in types for pm in PLAIN_MIMES):
+                plain = data
+        if plain is None:
+            # 显式读取纯文本作为正文（不依赖 wl-paste --watch 的默认推断类型）
+            for pm in PLAIN_MIMES:
+                if pm in types:
+                    plain = paste_bytes(pm, timeout=PASTE_TIMEOUT)
+                    if plain:
+                        break
+        if not plain:
+            return 0
+        data = plain
+
+    if len(data) > MAX_BYTES:
+        return 0
+    try:
+        text = data.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        return 0
+    if len(text) < MIN_LEN or not text.strip():
+        return 0
+    html = None
+    if rich:
+        h = None
+        if html_from_stdin is not None:
+            h = html_from_stdin
+        else:
+            hb = paste_bytes("text/html", timeout=PASTE_TIMEOUT)
+            if hb and len(hb) <= MAX_HTML_BYTES:
+                h = hb.decode("utf-8", "replace")
+        if h and h.strip():
+            html = h
+    record("text", text, text, html=html)
+    return 0
+
+
+def _ensure_gi_path():
+    dist = "/usr/lib/python3/dist-packages"
+    if dist not in sys.path:
+        sys.path.insert(0, dist)
+
+
+def do_daemon():
+    import subprocess
+    init_db()
+    lock = open(LOCK_PATH, "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        # 已有实例在运行（用 a+ 打开避免截断对方写入的 PID）
+        return 0
+    try:
+        os.chmod(LOCK_PATH, 0o600)
+        lock.seek(0)
+        lock.truncate()
+        lock.write(str(os.getpid()))
+        lock.flush()
+    except OSError:
+        pass
+
+    # 通过会话总线按需激活（若已由 D-Bus 拉起则占住服务名，便于再次唤醒）
+    _bus_conn = None
+    try:
+        _ensure_gi_path()
+        from gi.repository import Gio, GLib
+        _bus_conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        _bus_conn.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "RequestName",
+            GLib.Variant("(su)", ("com.kylin.ClipboardHistory", 0)),
+            None, Gio.DBusCallFlags.NONE, 2000, None,
+        )
+    except Exception:
+        _bus_conn = None
+
+    py = PYTHON_BIN
+    current = {"proc": None}
+
+    def on_term(*_args):
+        # 先结束 wl-paste --watch 子进程，避免重启/卸载后残留孤儿监听进程
+        p = current.get("proc")
+        if p is not None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        os._exit(0)
+
+    try:
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGINT, on_term)
+    except Exception:
+        pass
+
+    while True:
+        proc = subprocess.Popen(
+            [WL_PASTE, "--no-newline", "--watch", py, "-S",
+             os.path.abspath(__file__), "--record"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        current["proc"] = proc
+        proc.wait()
+        current["proc"] = None
+        time.sleep(1.0)
+
+
+def main():
+    if "--record" in sys.argv:
+        sys.exit(do_record())
+    elif "--init" in sys.argv:
+        init_db()
+        sys.exit(0)
+    else:
+        sys.exit(do_daemon())
+
+
+if __name__ == "__main__":
+    main()

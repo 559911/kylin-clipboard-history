@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=X11-Wayland Clipboard Sync
+Name[zh_CN]=X11 剪贴板同步
+Comment=将 X11 应用的图片与文件复制同步到 Wayland 剪贴板
+Exec=@PYTHON@ -S @BIN_DIR@/x11-wayland-clipboard-sync
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=剪贴板历史面板（常驻加速）
+Comment=Win+V 剪贴板历史面板常驻后台，预先加载界面以便即时呼出
+Exec=@PYTHON@ -S @BIN_DIR@/clipboard-history-picker --resident
+Icon=edit-paste
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=2

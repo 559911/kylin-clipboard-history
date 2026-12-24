@@ -1,0 +1,443 @@
+#!/usr/bin/python3 -S
+# -*- coding: utf-8 -*-
+"""多格式 Wayland 剪贴板持有者（供剪贴板历史面板复制富文本/文件时使用）。
+
+背景：本机 `wl-copy`（wl-clipboard 2.0.0）一次只能声明一个 MIME 类型。
+为了把富文本按原格式（text/html + 纯文本）或文件（uri-list + GNOME 文件列表
++ 纯文本路径）同时写入剪贴板，这里直接通过 libwayland-client 使用
+`zwlr_data_control_manager_v1`（v2，wlr-data-control）协议声明一个可提供
+多个 MIME 类型的数据源，并在后台保持选中状态直到被新的剪贴板内容替换。
+
+用法（由 clipboard-history-picker 调用，不面向普通用户直接使用）：
+  从标准输入读取二进制帧（最多 4MB）：
+    4 字节魔数 "KCO1"，1 字节 MIME 数量 N（1..16），随后 N 组：
+      2 字节大端 MIME 长度 + MIME 字符串
+      4 字节大端数据长度 + 数据字节
+  成功设置选区后向标准输出写一行 "READY" 并继续驻留；
+  收到 cancelled 事件（剪贴板被其它程序改写）或 SIGTERM 时退出。
+
+环境变量：
+  WAYLAND_DISPLAY / XDG_RUNTIME_DIR 等沿用当前会话环境。
+  CLIPBOARD_HISTORY_CLIP_OWNER_MAX_TOTAL 可调整载荷总上限（默认 4MB）。
+
+退出码：0 正常（被取消或信号结束）；1 连接/协议失败；2 输入帧格式错误。
+"""
+
+import ctypes
+import os
+import select
+import signal
+import struct
+import sys
+
+os.umask(0o077)
+
+MAX_TOTAL = 4 * 1024 * 1024
+MAX_MIME_TYPES = 16
+MAX_MIME_LEN = 128
+
+
+class WlMessage(ctypes.Structure):
+    pass
+
+
+class WlInterface(ctypes.Structure):
+    pass
+
+
+WlMessage._fields_ = [
+    ("name", ctypes.c_char_p),
+    ("signature", ctypes.c_char_p),
+    ("types", ctypes.POINTER(ctypes.POINTER(WlInterface))),
+]
+WlInterface._fields_ = [
+    ("name", ctypes.c_char_p),
+    ("version", ctypes.c_int),
+    ("method_count", ctypes.c_int),
+    ("methods", ctypes.POINTER(WlMessage)),
+    ("event_count", ctypes.c_int),
+    ("events", ctypes.POINTER(WlMessage)),
+]
+
+
+class WlArgument(ctypes.Union):
+    _fields_ = [
+        ("i", ctypes.c_int32),
+        ("u", ctypes.c_uint32),
+        ("s", ctypes.c_char_p),
+        ("o", ctypes.c_void_p),
+        ("n", ctypes.c_uint32),
+        ("a", ctypes.c_void_p),
+        ("h", ctypes.c_int32),
+        ("_pad", ctypes.c_uint64),
+    ]
+
+
+_keep_alive = []
+
+
+def _make_interface(name, version, methods_spec, events_spec):
+    """手工构造 struct wl_interface（libwayland 未内置 wlr-data-control 接口）。"""
+    keep_types = []
+
+    def build_messages(specs):
+        arr = (WlMessage * len(specs))()
+        for i, (mname, sig, ifaces) in enumerate(specs):
+            arr[i].name = mname.encode("ascii")
+            arr[i].signature = sig.encode("ascii")
+            if ifaces:
+                ta = (ctypes.POINTER(WlInterface) * len(ifaces))()
+                for j, it in enumerate(ifaces):
+                    ta[j] = ctypes.cast(ctypes.byref(it), ctypes.POINTER(WlInterface))
+                keep_types.append(ta)
+                arr[i].types = ctypes.cast(
+                    ta, ctypes.POINTER(ctypes.POINTER(WlInterface)))
+            else:
+                arr[i].types = None
+        return arr
+
+    methods = build_messages(methods_spec)
+    events = build_messages(events_spec)
+    iface = WlInterface()
+    iface.name = name.encode("ascii")
+    iface.version = version
+    iface.method_count = len(methods_spec)
+    iface.methods = ctypes.cast(methods, ctypes.POINTER(WlMessage))
+    iface.event_count = len(events_spec)
+    iface.events = ctypes.cast(events, ctypes.POINTER(WlMessage)) if events_spec else None
+    _keep_alive.extend([methods, events, iface, keep_types])
+    return iface
+
+
+def _build_interfaces():
+    """对应 wlr-data-control-unstable-v1.xml 的 v2 接口定义。"""
+    source = _make_interface(
+        "zwlr_data_control_source_v1", 1,
+        [("offer", "s", None), ("destroy", "", None)],
+        [("send", "sh", None), ("cancelled", "", None)],
+    )
+    offer = _make_interface(
+        "zwlr_data_control_offer_v1", 1,
+        [("receive", "sh", None), ("destroy", "", None)],
+        [("offer", "s", None)],
+    )
+    device = _make_interface(
+        "zwlr_data_control_device_v1", 2,
+        [("set_selection", "?o", [source]),
+         ("destroy", "", None),
+         ("set_primary_selection", "2?o", [source])],
+        [("data_offer", "n", [offer]),
+         ("selection", "?o", [offer]),
+         ("finished", "", None),
+         ("primary_selection", "2?o", [offer])],
+    )
+    manager = _make_interface(
+        "zwlr_data_control_manager_v1", 2,
+        [("create_data_source", "n", [source]),
+         ("get_data_device", "no", [device])],
+        [],
+    )
+    return manager, device, source, offer
+
+
+def read_payload(stream, max_total=MAX_TOTAL):
+    """解析 stdin 二进制帧，返回 [(mime_bytes, data_bytes), ...]。"""
+    raw = stream.read(max_total + 1024)
+    if len(raw) < 8 or raw[:4] != b"KCO1":
+        raise ValueError("bad payload header")
+    count = raw[4]
+    if count < 1 or count > MAX_MIME_TYPES:
+        raise ValueError("bad payload count")
+    off = 5
+    items = []
+    total = 0
+    for _ in range(count):
+        if off + 2 > len(raw):
+            raise ValueError("truncated mime length")
+        mlen = struct.unpack(">H", raw[off:off + 2])[0]
+        off += 2
+        if mlen < 1 or mlen > MAX_MIME_LEN or off + mlen + 4 > len(raw):
+            raise ValueError("invalid mime")
+        mime = raw[off:off + mlen]
+        off += mlen
+        dlen = struct.unpack(">I", raw[off:off + 4])[0]
+        off += 4
+        if dlen > max_total or off + dlen > len(raw):
+            raise ValueError("invalid data length")
+        total += dlen
+        if total > max_total:
+            raise ValueError("payload too large")
+        items.append((mime, raw[off:off + dlen]))
+        off += dlen
+    if off != len(raw):
+        raise ValueError("trailing bytes")
+    if len({m for m, _ in items}) != len(items):
+        raise ValueError("duplicate mime")
+    return items
+
+
+def _load_lib():
+    lib = ctypes.CDLL("libwayland-client.so.0")
+    lib.wl_display_connect.argtypes = [ctypes.c_char_p]
+    lib.wl_display_connect.restype = ctypes.c_void_p
+    lib.wl_display_disconnect.argtypes = [ctypes.c_void_p]
+    lib.wl_display_dispatch.argtypes = [ctypes.c_void_p]
+    lib.wl_display_dispatch.restype = ctypes.c_int
+    lib.wl_display_roundtrip.argtypes = [ctypes.c_void_p]
+    lib.wl_display_roundtrip.restype = ctypes.c_int
+    lib.wl_display_flush.argtypes = [ctypes.c_void_p]
+    lib.wl_display_flush.restype = ctypes.c_int
+    lib.wl_proxy_marshal_array_constructor.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(WlArgument),
+        ctypes.POINTER(WlInterface),
+    ]
+    lib.wl_proxy_marshal_array_constructor.restype = ctypes.c_void_p
+    lib.wl_proxy_marshal_array.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(WlArgument),
+    ]
+    lib.wl_proxy_marshal_array.restype = None
+    lib.wl_proxy_add_listener.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.wl_proxy_add_listener.restype = ctypes.c_int
+    lib.wl_proxy_destroy.argtypes = [ctypes.c_void_p]
+    return lib
+
+
+def main():
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    # 保持系统默认终止动作：即使阻塞在 Wayland 事件循环里，SIGTERM/SIGINT 也能立即结束进程，
+    # 内核关闭连接后合成器会自动清理选区；不需要在回调线程里做额外清理。
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+    try:
+        max_total = int(os.environ.get("CLIPBOARD_HISTORY_CLIP_OWNER_MAX_TOTAL", MAX_TOTAL))
+    except ValueError:
+        max_total = MAX_TOTAL
+    if max_total < 1024 or max_total > 32 * 1024 * 1024:
+        max_total = MAX_TOTAL
+
+    try:
+        items = read_payload(sys.stdin.buffer, max_total)
+    except Exception as exc:
+        sys.stderr.write("clip-owner: payload error: %s\n" % exc)
+        return 2
+    payloads = dict(items)
+
+    manager_iface, device_iface, source_iface, offer_iface = _build_interfaces()
+
+    try:
+        lib = _load_lib()
+    except OSError as exc:
+        sys.stderr.write("clip-owner: libwayland-client unavailable: %s\n" % exc)
+        return 1
+
+    try:
+        reg_iface = WlInterface.in_dll(lib, "wl_registry_interface")
+        seat_iface = WlInterface.in_dll(lib, "wl_seat_interface")
+    except ValueError as exc:
+        sys.stderr.write("clip-owner: libwayland interface missing: %s\n" % exc)
+        return 1
+
+    state = {
+        "display": None,
+        "seat": None,
+        "manager": None,
+        "device": None,
+        "cancelled": False,
+        "stop": False,
+    }
+
+    GLOBAL_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p,
+                                 ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32)
+    REMOVE_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+    SEND_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p,
+                               ctypes.c_char_p, ctypes.c_int32)
+    CANCEL_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+    DEV_OFFER_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    DEV_SEL_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    DEV_FIN_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+    SEAT_CAP_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+    SEAT_NAME_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)
+
+    def add_listener(proxy, callbacks):
+        arr = (ctypes.c_void_p * len(callbacks))()
+        for i, cb in enumerate(callbacks):
+            arr[i] = ctypes.cast(cb, ctypes.c_void_p).value
+        _keep_alive.append((arr, list(callbacks)))
+        if lib.wl_proxy_add_listener(
+                proxy, ctypes.cast(arr, ctypes.c_void_p), None) != 0:
+            raise RuntimeError("wl_proxy_add_listener failed")
+
+    def bind_global(reg, name, iface_name, version, iface):
+        args = (WlArgument * 4)()
+        args[0].u = name
+        args[1].s = iface_name
+        args[2].u = version
+        args[3].o = None
+        return lib.wl_proxy_marshal_array_constructor(
+            reg, 0, args, ctypes.cast(ctypes.byref(iface), ctypes.POINTER(WlInterface)))
+
+    @GLOBAL_CB
+    def on_global(_data, reg, name, iface_name, version):
+        try:
+            iname = iface_name.decode("utf-8", "replace") if iface_name else ""
+            if iname == "wl_seat" and not state["seat"]:
+                state["seat"] = bind_global(
+                    reg, name, iface_name, min(version, 1), seat_iface)
+                if state["seat"]:
+                    add_listener(state["seat"], [
+                        SEAT_CAP_CB(lambda *_a: None),
+                        SEAT_NAME_CB(lambda *_a: None),
+                    ])
+            elif iname == "zwlr_data_control_manager_v1" and not state["manager"]:
+                state["manager"] = bind_global(
+                    reg, name, iface_name, min(version, 2), manager_iface)
+        except Exception as exc:
+            sys.stderr.write("clip-owner: registry handler error: %s\n" % exc)
+
+    @REMOVE_CB
+    def on_global_remove(_data, _reg, _name):
+        pass
+
+    @SEND_CB
+    def on_send(_data, _src, mime, fd):
+        """接收方请求某个 MIME：把对应数据写入管道并关闭 fd。"""
+        try:
+            key = mime if mime is not None else b""
+            data = payloads.get(key)
+            if data:
+                mv = memoryview(data)
+                off = 0
+                while off < len(mv):
+                    try:
+                        n = os.write(fd, mv[off:])
+                    except InterruptedError:
+                        continue
+                    except BlockingIOError:
+                        try:
+                            select.select([], [fd], [], 1.0)
+                        except Exception:
+                            break
+                        continue
+                    except OSError:
+                        break
+                    if n <= 0:
+                        break
+                    off += n
+        except Exception:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    @CANCEL_CB
+    def on_cancelled(_data, _src):
+        state["cancelled"] = True
+
+    @DEV_OFFER_CB
+    def on_data_offer(_data, _dev, _offer):
+        pass
+
+    @DEV_SEL_CB
+    def on_selection(_data, _dev, _offer):
+        pass
+
+    @DEV_FIN_CB
+    def on_finished(_data, _dev):
+        state["stop"] = True
+
+    @DEV_SEL_CB
+    def on_primary(_data, _dev, _offer):
+        pass
+
+    try:
+        dpy = lib.wl_display_connect(None)
+        if not dpy:
+            sys.stderr.write("clip-owner: cannot connect to Wayland display\n")
+            return 1
+        state["display"] = dpy
+
+        reg_args = (WlArgument * 1)()
+        reg = lib.wl_proxy_marshal_array_constructor(
+            dpy, 1, reg_args,
+            ctypes.cast(ctypes.byref(reg_iface), ctypes.POINTER(WlInterface)))
+        if not reg:
+            sys.stderr.write("clip-owner: get_registry failed\n")
+            return 1
+        add_listener(reg, [GLOBAL_CB(on_global), REMOVE_CB(on_global_remove)])
+
+        if lib.wl_display_roundtrip(dpy) < 0:
+            sys.stderr.write("clip-owner: registry roundtrip failed\n")
+            return 1
+        if not state["seat"] or not state["manager"]:
+            sys.stderr.write(
+                "clip-owner: compositor lacks zwlr_data_control_manager_v1\n")
+            return 1
+
+        dev_args = (WlArgument * 2)()
+        dev_args[0].o = None
+        dev_args[1].o = state["seat"]
+        device = lib.wl_proxy_marshal_array_constructor(
+            state["manager"], 1, dev_args,
+            ctypes.cast(ctypes.byref(device_iface), ctypes.POINTER(WlInterface)))
+        if not device:
+            sys.stderr.write("clip-owner: get_data_device failed\n")
+            return 1
+        state["device"] = device
+        add_listener(device, [
+            DEV_OFFER_CB(on_data_offer),
+            DEV_SEL_CB(on_selection),
+            DEV_FIN_CB(on_finished),
+            DEV_SEL_CB(on_primary),
+        ])
+
+        src_args = (WlArgument * 1)()
+        src_args[0].o = None
+        source = lib.wl_proxy_marshal_array_constructor(
+            state["manager"], 0, src_args,
+            ctypes.cast(ctypes.byref(source_iface), ctypes.POINTER(WlInterface)))
+        if not source:
+            sys.stderr.write("clip-owner: create_data_source failed\n")
+            return 1
+        add_listener(source, [SEND_CB(on_send), CANCEL_CB(on_cancelled)])
+
+        for mime, _data in items:
+            off_args = (WlArgument * 1)()
+            off_args[0].s = mime
+            lib.wl_proxy_marshal_array(source, 0, off_args)
+
+        sel_args = (WlArgument * 1)()
+        sel_args[0].o = source
+        lib.wl_proxy_marshal_array(device, 0, sel_args)
+        lib.wl_display_flush(dpy)
+        if lib.wl_display_roundtrip(dpy) < 0:
+            sys.stderr.write("clip-owner: set_selection roundtrip failed\n")
+            return 1
+
+        sys.stdout.write("READY\n")
+        sys.stdout.flush()
+
+        while not state["cancelled"] and not state["stop"]:
+            if lib.wl_display_dispatch(dpy) < 0:
+                break
+    except SystemExit:
+        raise
+    except Exception as exc:
+        sys.stderr.write("clip-owner: %s\n" % exc)
+        return 1
+    finally:
+        dpy = state.get("display")
+        if dpy:
+            try:
+                lib.wl_display_disconnect(dpy)
+            except Exception:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

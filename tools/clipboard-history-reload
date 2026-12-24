@@ -1,0 +1,448 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""重启剪贴板历史后台服务与常驻面板，使新代码生效（无需注销）。
+
+用法:
+  clipboard-history-reload           停止并重新启动后台服务、同步服务与常驻面板
+  clipboard-history-reload --stop    仅停止这些进程（安装/卸载脚本内部使用）
+  clipboard-history-reload --start   仅启动这些进程
+"""
+
+import os
+import sys
+import time
+import signal
+import socket
+import subprocess
+
+sys.path.insert(0, "/usr/lib/python3/dist-packages")
+try:
+    import gi
+    gi.require_version("Gio", "2.0")
+    gi.require_version("GLib", "2.0")
+    from gi.repository import Gio, GLib
+except Exception:
+    Gio = None
+    GLib = None
+
+HOME = os.path.expanduser("~")
+BIN_DIR = os.path.join(HOME, ".local", "bin")
+BASE = os.path.join(HOME, ".local", "share", "clipboard-history")
+SOCK_PATH = os.path.join(BASE, "picker.sock")
+RESIDENT_LOCK = os.path.join(BASE, "picker-resident.lock")
+DAEMON_LOCK = os.path.join(BASE, "daemon.lock")
+SYNC_LOCK = os.path.join(BASE, "x11-sync.lock")
+DAEMON_BIN = os.path.join(BIN_DIR, "clipboard-history-daemon")
+SYNC_BIN = os.path.join(BIN_DIR, "x11-wayland-clipboard-sync")
+PICKER_BIN = os.path.join(BIN_DIR, "clipboard-history-picker")
+PYTHON = os.environ.get("CLIPBOARD_HISTORY_PYTHON") or (
+    "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+)
+
+PICKER_MARKER = ("clipboard-history-picker",)
+DAEMON_MARKER = ("clipboard-history-daemon",)
+SYNC_MARKER = ("x11-wayland-clipboard-sync",)
+SERVICES = (
+    ("com.kylin.ClipboardHistory", DAEMON_LOCK, DAEMON_MARKER, DAEMON_BIN),
+    ("com.kylin.X11WaylandClipboardSync", SYNC_LOCK, SYNC_MARKER, SYNC_BIN),
+)
+
+_BUS = None
+
+
+def _get_bus():
+    global _BUS
+    if _BUS is not None or Gio is None:
+        return _BUS
+    try:
+        _BUS = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except Exception:
+        _BUS = None
+    return _BUS
+
+
+def _read_pid(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            s = f.read().strip()
+        if s.isdigit() and int(s) > 1:
+            return int(s)
+    except OSError:
+        pass
+    return 0
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _cmdline(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _is_ours(pid, markers):
+    if not pid or pid <= 1:
+        return False
+    cmd = _cmdline(pid)
+    return bool(cmd) and any(m in cmd for m in markers)
+
+
+def _ppid(pid):
+    try:
+        with open("/proc/%d/stat" % pid, "r", encoding="utf-8", errors="replace") as f:
+            data = f.read()
+        rest = data[data.rfind(")") + 2:].split()
+        return int(rest[1])
+    except Exception:
+        return 0
+
+
+def _children(pid):
+    out = []
+    try:
+        with open("/proc/%d/task/%d/children" % (pid, pid), "r", encoding="utf-8") as f:
+            for tok in f.read().split():
+                if tok.isdigit():
+                    out.append(int(tok))
+        return out
+    except OSError:
+        pass
+    try:
+        for name in os.listdir("/proc"):
+            if name.isdigit() and _ppid(int(name)) == pid:
+                out.append(int(name))
+    except OSError:
+        pass
+    return out
+
+
+def _wait_dead(pid, timeout):
+    end = time.time() + timeout
+    while True:
+        if not _alive(pid):
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.03)
+
+
+def _terminate(pid, markers, timeout=1.0):
+    """仅终止命令行匹配本工具的指定进程，避免 PID 复用误杀。"""
+    if not _is_ours(pid, markers):
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return True
+    if not _wait_dead(pid, timeout):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        _wait_dead(pid, 0.4)
+    return True
+
+
+def _terminate_service(pid, marker):
+    """终止后台服务，并先结束其 wl-paste --watch 子进程避免残留孤儿监听。"""
+    if not _is_ours(pid, marker):
+        return False
+    kids = _children(pid)
+    for child in kids:
+        if _is_ours(child, ("wl-paste",)):
+            try:
+                os.kill(child, signal.SIGTERM)
+            except OSError:
+                pass
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return True
+    if not _wait_dead(pid, 1.2):
+        for child in kids + _children(pid):
+            if _is_ours(child, ("wl-paste",)):
+                try:
+                    os.kill(child, signal.SIGKILL)
+                except OSError:
+                    pass
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        _wait_dead(pid, 0.4)
+    return True
+
+
+def _dbus_pid(name):
+    bus = _get_bus()
+    if bus is None:
+        return 0
+    try:
+        res = bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "GetConnectionUnixProcessID",
+            GLib.Variant("(s)", (name,)), None, Gio.DBusCallFlags.NONE, 800, None,
+        )
+        pid = int(res.unpack()[0])
+        return pid if pid > 1 else 0
+    except Exception:
+        return 0
+
+
+def _name_has_owner(name):
+    bus = _get_bus()
+    if bus is None:
+        return False
+    try:
+        res = bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "NameHasOwner",
+            GLib.Variant("(s)", (name,)), None, Gio.DBusCallFlags.NONE, 400, None,
+        )
+        return bool(res.unpack()[0])
+    except Exception:
+        return False
+
+
+def _send_socket(cmd, timeout=0.25):
+    s = None
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(SOCK_PATH)
+        s.sendall(cmd.encode("utf-8") + b"\n")
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        return True
+    except Exception:
+        return False
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _socket_ready():
+    s = None
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.25)
+        s.connect(SOCK_PATH)
+        return True
+    except Exception:
+        return False
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _ancestor_has(pid, markers):
+    cur = _ppid(pid)
+    for _ in range(32):
+        if cur <= 1:
+            return False
+        if _is_ours(cur, markers):
+            return True
+        nxt = _ppid(cur)
+        if nxt <= 0 or nxt == cur:
+            return False
+        cur = nxt
+    return False
+
+
+def _cleanup_orphan_watchers():
+    """清理不属于存活服务的 wl-paste --watch 残留（含被 subreaper 收养的孤儿）。"""
+    me = os.getpid()
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid <= 1 or pid == me:
+            continue
+        cmd = _cmdline(pid)
+        if "wl-paste" not in cmd:
+            continue
+        if ("clipboard-history-daemon" not in cmd
+                and "--watch echo CHANGED" not in cmd):
+            continue
+        if _ancestor_has(pid, ("clipboard-history-daemon", "x11-wayland-clipboard-sync")):
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def _stop_picker():
+    pid = _read_pid(RESIDENT_LOCK)
+    if pid and not _is_ours(pid, PICKER_MARKER):
+        pid = 0
+    sent = _send_socket("quit")
+    if pid:
+        if not _wait_dead(pid, 0.8):
+            _terminate(pid, PICKER_MARKER, 0.8)
+    elif sent:
+        end = time.time() + 1.0
+        while time.time() < end and os.path.exists(SOCK_PATH):
+            if not _socket_ready():
+                break
+            time.sleep(0.05)
+    if os.path.exists(SOCK_PATH) and not _socket_ready():
+        try:
+            os.unlink(SOCK_PATH)
+        except OSError:
+            pass
+
+
+def _stop_all():
+    _stop_picker()
+    for name, lock_path, marker, _path in SERVICES:
+        pids = []
+        pid = _dbus_pid(name)
+        if pid:
+            pids.append(pid)
+        lpid = _read_pid(lock_path)
+        if lpid:
+            pids.append(lpid)
+        for p in pids:
+            _terminate_service(p, marker)
+    _cleanup_orphan_watchers()
+
+
+def _wait_service(name, lock_path, marker, timeout):
+    end = time.time() + timeout
+    while True:
+        pid = _read_pid(lock_path)
+        if pid and _is_ours(pid, marker) and _alive(pid):
+            return True
+        if _name_has_owner(name):
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.05)
+
+
+def _start_service(name, lock_path, marker, bin_path):
+    if _name_has_owner(name):
+        return True
+    bus = _get_bus()
+    if bus is not None:
+        try:
+            bus.call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", "StartServiceByName",
+                GLib.Variant("(su)", (name, 0)), None, Gio.DBusCallFlags.NONE, 3000, None,
+            )
+        except Exception:
+            pass
+        if _wait_service(name, lock_path, marker, 1.0):
+            return True
+    try:
+        subprocess.Popen(
+            [PYTHON, "-S", bin_path],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    except Exception:
+        return False
+    return _wait_service(name, lock_path, marker, 2.0)
+
+
+def _start_picker():
+    if _socket_ready():
+        return True
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("未检测到图形会话（DISPLAY/WAYLAND_DISPLAY），跳过启动常驻面板", file=sys.stderr)
+        return False
+    try:
+        subprocess.Popen(
+            [PYTHON, "-S", PICKER_BIN, "--resident"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    except Exception as exc:
+        print("启动常驻面板失败：%s" % exc, file=sys.stderr)
+        return False
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if _socket_ready():
+            return True
+        time.sleep(0.08)
+    return False
+
+
+def _usage():
+    print(
+        "用法: clipboard-history-reload [--stop | --start]\n"
+        "  不带参数  停止并重新启动后台服务、同步服务与常驻面板\n"
+        "  --stop    仅停止（安装/卸载脚本内部使用）\n"
+        "  --start   仅启动"
+    )
+
+
+def main():
+    mode = "restart"
+    for arg in sys.argv[1:]:
+        if arg == "--stop":
+            mode = "stop"
+        elif arg == "--start":
+            mode = "start"
+        elif arg in ("-h", "--help"):
+            _usage()
+            return 0
+        else:
+            print("未知参数: %s" % arg, file=sys.stderr)
+            _usage()
+            return 2
+
+    if mode in ("restart", "stop"):
+        _stop_all()
+    if mode == "stop":
+        return 0
+
+    results = {}
+    for name, lock_path, marker, bin_path in SERVICES:
+        results[name] = _start_service(name, lock_path, marker, bin_path)
+    results["picker"] = _start_picker()
+    ok = all(results.values())
+    action = "重启" if mode == "restart" else "启动"
+    if ok:
+        print("已%s：后台服务、同步服务与常驻面板" % action)
+        return 0
+    print(
+        "部分服务未就绪（后台服务=%s，同步服务=%s，常驻面板=%s）"
+        % (
+            results.get("com.kylin.ClipboardHistory"),
+            results.get("com.kylin.X11WaylandClipboardSync"),
+            results.get("picker"),
+        ),
+        file=sys.stderr,
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=剪贴板历史
+Name[en]=Clipboard History
+Comment=显示剪贴板历史记录（Win+V）
+Exec=@BIN_DIR@/clipboard-history-toggle
+Icon=edit-paste
+Terminal=false
+NoDisplay=true
+Categories=Utility;

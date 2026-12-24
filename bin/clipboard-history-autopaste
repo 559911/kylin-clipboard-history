@@ -1,0 +1,232 @@
+#!/usr/bin/python3 -S
+# -*- coding: utf-8 -*-
+"""在剪贴板历史面板隐藏、焦点回到原窗口后，自动发送 Ctrl+V。
+
+用法: clipboard-history-autopaste <picker_xid> <target_xid> [picker_pid]
+- target_xid: 呼出面板前记录的焦点 X11/XWayland 窗口，用于精确等待焦点回归
+- picker_pid: >1 时先等该面板进程退出（仅非常驻模式）；常驻模式传 0
+优先用 libXtst XTest 直接注入按键，仅在不可用或存在修饰键时回退 xdotool。
+"""
+
+import os
+import sys
+import time
+
+
+def _resolve_cmd(name, env_var=None):
+    if env_var:
+        v = os.environ.get(env_var)
+        if v:
+            return v
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    for base in ("/usr/bin", "/usr/local/bin"):
+        p = os.path.join(base, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return name
+
+
+XDOTOOL = _resolve_cmd("xdotool", "CLIPBOARD_HISTORY_XDOTOOL")
+_x11_state = {}
+_X11_MOD_KEYSYMS = (0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe7, 0xffe8,
+                    0xffe9, 0xffea, 0xffeb, 0xffec)
+
+
+def proc_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _x11_display_state():
+    st = _x11_state
+    lib = st.get("lib")
+    if lib is None:
+        import ctypes
+        lib = ctypes.CDLL("libX11.so.6")
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XGetInputFocus.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        lib.XStringToKeysym.restype = ctypes.c_ulong
+        lib.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        lib.XKeysymToKeycode.restype = ctypes.c_ubyte
+        lib.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        lib.XQueryKeymap.restype = ctypes.c_int
+        lib.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.XFlush.restype = ctypes.c_int
+        lib.XFlush.argtypes = [ctypes.c_void_p]
+        st["lib"] = lib
+        st["ctypes"] = ctypes
+    dpy = st.get("dpy")
+    if not dpy:
+        dpy = lib.XOpenDisplay(None)
+        if not dpy:
+            raise RuntimeError("XOpenDisplay failed")
+        st["dpy"] = dpy
+    return lib, dpy, st["ctypes"]
+
+
+def _x11_focused_xid():
+    """直接读取 X11 输入焦点，避免等待焦点时反复 fork xdotool。"""
+    try:
+        lib, dpy, ctypes = _x11_display_state()
+        focus = ctypes.c_ulong(0)
+        revert = ctypes.c_int(0)
+        lib.XGetInputFocus(dpy, ctypes.byref(focus), ctypes.byref(revert))
+        return str(int(focus.value))
+    except Exception:
+        _x11_state["dpy"] = None
+        return None
+
+
+def _x11_inject_ctrl_v():
+    """用 libXtst XTest 直接发送 Ctrl+V；不可用或已有修饰键按下时返回 False。"""
+    st = _x11_state
+    try:
+        lib, dpy, ctypes = _x11_display_state()
+        xt = st.get("xtest")
+        if xt is None and not st.get("xtest_unavailable"):
+            xt = ctypes.CDLL("libXtst.so.6")
+            xt.XTestQueryExtension.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ]
+            xt.XTestQueryExtension.restype = ctypes.c_int
+            xt.XTestFakeKeyEvent.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong,
+            ]
+            xt.XTestFakeKeyEvent.restype = ctypes.c_int
+            ev = ctypes.c_int(0)
+            er = ctypes.c_int(0)
+            maj = ctypes.c_int(0)
+            mino = ctypes.c_int(0)
+            if not xt.XTestQueryExtension(
+                    dpy, ctypes.byref(ev), ctypes.byref(er),
+                    ctypes.byref(maj), ctypes.byref(mino)):
+                st["xtest_unavailable"] = True
+                return False
+            st["xtest"] = xt
+        if xt is None:
+            return False
+        keymap = ctypes.create_string_buffer(32)
+        lib.XQueryKeymap(dpy, keymap)
+        raw = keymap.raw
+        for ks in _X11_MOD_KEYSYMS:
+            kc = int(lib.XKeysymToKeycode(dpy, ks))
+            if kc and (raw[kc >> 3] & (1 << (kc & 7))):
+                return False
+        ctrl = st.get("kc_ctrl")
+        vk = st.get("kc_v")
+        if not ctrl or not vk:
+            ctrl = int(lib.XKeysymToKeycode(dpy, lib.XStringToKeysym(b"Control_L")))
+            vk = int(lib.XKeysymToKeycode(dpy, lib.XStringToKeysym(b"v")))
+            if not ctrl or not vk:
+                return False
+            st["kc_ctrl"] = ctrl
+            st["kc_v"] = vk
+        xt.XTestFakeKeyEvent(dpy, ctrl, 1, 0)
+        xt.XTestFakeKeyEvent(dpy, vk, 1, 0)
+        xt.XTestFakeKeyEvent(dpy, vk, 0, 0)
+        xt.XTestFakeKeyEvent(dpy, ctrl, 0, 0)
+        lib.XFlush(dpy)
+        return True
+    except Exception:
+        st["xtest"] = None
+        st["xtest_unavailable"] = True
+        return False
+
+
+def focused_xid():
+    xid = _x11_focused_xid()
+    if xid is not None:
+        return xid
+    try:
+        import subprocess
+        out = subprocess.check_output(
+            [XDOTOOL, "getwindowfocus"], stderr=subprocess.DEVNULL, timeout=1
+        )
+        return out.decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+
+
+def main():
+    picker_xid = sys.argv[1] if len(sys.argv) > 1 else ""
+    target_xid = sys.argv[2] if len(sys.argv) > 2 else ""
+    picker_pid = 0
+    if len(sys.argv) > 3:
+        try:
+            picker_pid = int(sys.argv[3])
+        except ValueError:
+            picker_pid = 0
+
+    if picker_pid > 1:
+        # 非常驻模式：等待旧面板进程退出（最多约 1.2s）
+        for _ in range(240):
+            if not proc_alive(picker_pid):
+                break
+            time.sleep(0.005)
+
+    has_target = target_xid.isdigit() and target_xid != "0"
+    if has_target:
+        # 精确等待焦点回到原窗口（连续两次确认，避开切换瞬间）；正常几十毫秒内完成
+        deadline = time.time() + 0.55
+        stable = 0
+        matched = False
+        while time.time() < deadline:
+            cur = focused_xid()
+            if cur == target_xid:
+                stable += 1
+                if stable >= 2:
+                    matched = True
+                    break
+            else:
+                stable = 0
+            time.sleep(0.006)
+        if matched:
+            time.sleep(0.010)
+        else:
+            # 目标未在超时内拿回焦点：若面板仍占焦点则放弃，避免贴进面板；
+            # 否则沿用旧行为向当前焦点窗口发送（兼容取不到 target 的场景）
+            cur = focused_xid()
+            if picker_xid and cur == picker_xid:
+                return 0
+            time.sleep(0.020)
+    else:
+        # 没有可用的目标 xid：短暂等待面板隐藏/焦点恢复后发送
+        time.sleep(0.045)
+        for _ in range(10):
+            cur = focused_xid()
+            if not cur or cur == "0" or (picker_xid and cur == picker_xid):
+                time.sleep(0.010)
+                continue
+            break
+
+    if not _x11_inject_ctrl_v():
+        try:
+            import subprocess
+            subprocess.run(
+                [XDOTOOL, "key", "--clearmodifiers", "ctrl+v"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=3,
+            )
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
