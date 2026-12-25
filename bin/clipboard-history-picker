@@ -1116,6 +1116,7 @@ class Picker:
         self._autopaste_source = None
         self._autopaste_state = None
         self._release_source = None
+        self._scroll_top_source = None
         self._undo_state = None
         self._undo_source = None
         self._built = 0
@@ -1305,7 +1306,7 @@ class Picker:
                 pass
 
     def _cancel_timers(self):
-        for attr in ("_close_source", "_search_source", "_release_source"):
+        for attr in ("_close_source", "_search_source", "_release_source", "_scroll_top_source"):
             src = getattr(self, attr, None)
             if src is not None:
                 try:
@@ -1928,9 +1929,15 @@ class Picker:
         if first is not None:
             self.listbox.select_row(first)
         self.scroll_to_selected()
+        # 切换类型/搜索后固定回到第一页：行控件复用时旧分配坐标尚未刷新，
+        # 立即归零并在布局完成后（idle）再兜底归零一次。
+        self._queue_scroll_top()
 
     def on_scroll(self, adj):
         if self._building or self._built >= len(self.shown):
+            return
+        # 重建后正在归位顶部时，不按旧的滚动位置补加载后续行
+        if getattr(self, "_scroll_top_source", None) is not None:
             return
         # 滚动接近底部时再追加下一批，启动时只创建可见区域附近的行控件
         if adj.get_value() + adj.get_page_size() >= adj.get_upper() - 320:
@@ -2148,11 +2155,62 @@ class Picker:
             return -1
         return row.get_index()
 
+    def _queue_scroll_top(self):
+        """立即把滚动条归零，并在本轮布局/分配完成后再归零一次。"""
+        try:
+            self.scrolled.get_vadjustment().set_value(0.0)
+        except Exception:
+            pass
+        src = getattr(self, "_scroll_top_source", None)
+        if src is not None:
+            try:
+                GLib.source_remove(src)
+            except Exception:
+                pass
+            self._scroll_top_source = None
+        try:
+            self._scroll_top_source = GLib.idle_add(
+                self._scroll_top_idle, self._render_gen)
+        except Exception:
+            self._scroll_top_source = None
+
+    def _scroll_top_idle(self, gen):
+        self._scroll_top_source = None
+        if gen != self._render_gen:
+            return False
+        try:
+            self.scrolled.get_vadjustment().set_value(0.0)
+        except Exception:
+            pass
+        # 布局后若仍不在顶部（极少数延迟分配），再补一次
+        try:
+            self._scroll_top_source = GLib.timeout_add(
+                50, self._scroll_top_deferred, gen)
+        except Exception:
+            self._scroll_top_source = None
+        return False
+
+    def _scroll_top_deferred(self, gen):
+        self._scroll_top_source = None
+        if gen != self._render_gen:
+            return False
+        row = self.listbox.get_selected_row()
+        try:
+            if row is not None and row.get_index() == 0:
+                self.scrolled.get_vadjustment().set_value(0.0)
+        except Exception:
+            pass
+        return False
+
     def scroll_to_selected(self):
         row = self.listbox.get_selected_row()
         if row is None:
             return
         adj = self.scrolled.get_vadjustment()
+        # 第一行必须严格从顶部开始，不依赖可能尚未刷新的行分配坐标
+        if row.get_index() == 0:
+            adj.set_value(0.0)
+            return
         alloc = row.get_allocation()
         upper = adj.get_upper()
         page = adj.get_page_size()
