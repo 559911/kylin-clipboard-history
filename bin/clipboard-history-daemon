@@ -13,6 +13,7 @@ import signal
 import hashlib
 import sqlite3
 import subprocess
+import zlib
 
 os.umask(0o077)
 
@@ -485,6 +486,93 @@ def _quick_image_mime(data):
     return ""
 
 
+def _sniff_image_mime(data):
+    """按内容魔数识别未声明 image/* 的图片（如 application/octet-stream）。"""
+    if not data or len(data) > MAX_IMAGE_BYTES or len(data) < 12:
+        return ""
+    if data.startswith(MAGIC["image/png"]) and _image_dimensions(data) is not None:
+        return "image/png"
+    if data.startswith(MAGIC["image/jpeg"]) and _image_dimensions(data) is not None:
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a") and _image_dimensions(data) is not None:
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and _image_dimensions(data) is not None:
+        return "image/webp"
+    return ""
+
+
+def _png_chunks_valid(data):
+    """校验完整 PNG 签名及每个 chunk 的 CRC，确认补字节后可正常解码。"""
+    if not data.startswith(MAGIC["image/png"]):
+        return False
+    i = 8
+    n = len(data)
+    seen_ihdr = False
+    while i + 12 <= n:
+        ln = int.from_bytes(data[i:i + 4], "big")
+        typ = data[i + 4:i + 8]
+        if ln > n - i - 12:
+            return False
+        body = data[i + 8:i + 8 + ln]
+        crc = int.from_bytes(data[i + 8 + ln:i + 12 + ln], "big")
+        if (zlib.crc32(typ + body) & 0xffffffff) != crc:
+            return False
+        if typ == b"IHDR":
+            if ln != 13:
+                return False
+            seen_ihdr = True
+        i += 12 + ln
+        if typ == b"IEND":
+            return seen_ihdr
+    return False
+
+
+def _repair_png_payload(data):
+    """个别应用写入剪贴板的 PNG 只丢了首字节 0x89；CRC 校验通过时补回。"""
+    if data.startswith(b"PNG\r\n\x1a\n"):
+        cand = b"\x89" + data
+        if _png_chunks_valid(cand):
+            return cand
+    return None
+
+
+def _is_binary_like_text(text):
+    """拒绝含 NUL 或非文本控制字符的负载，避免图片/二进制被误记为文本历史。"""
+    if not text:
+        return True
+    for ch in text:
+        o = ord(ch)
+        if o == 0 or o == 127:
+            return True
+        if o < 32 and ch not in "\t\n\r\x0b\x0c":
+            return True
+    return False
+
+
+def _file_uri_text_payload(text):
+    """纯 file:// URI 列表（单个或多个，空白分隔）返回规范化字节，否则返回 None。"""
+    s = (text or "").strip()
+    if not s:
+        return None
+    try:
+        from urllib.parse import unquote, urlparse
+    except Exception:
+        return None
+    tokens = s.split()
+    if not tokens:
+        return None
+    for tok in tokens:
+        if not tok.lower().startswith("file://"):
+            return None
+        try:
+            u = urlparse(tok)
+        except Exception:
+            return None
+        if u.scheme != "file" or not unquote(u.path or ""):
+            return None
+    return "\r\n".join(tokens).encode("utf-8")
+
+
 def _looks_like_uri_list(data):
     """保守判断 stdin 是否为 text/uri-list（每行需带 URI scheme）。"""
     if not data or b"\x00" in data:
@@ -574,20 +662,25 @@ def handle_image(types, stdin_data):
     return True
 
 
-def handle_files(types, stdin_data):
-    # 优先复用 stdin（已是合法 uri-list 时省去一次 wl-paste）；否则按明确类型重读
-    if _looks_like_uri_list(stdin_data):
-        raw = stdin_data
-    else:
-        raw = paste_bytes("text/uri-list", timeout=PASTE_TIMEOUT) if "text/uri-list" in types else b""
-    if not raw:
-        raw = stdin_data
+def record_files_raw(raw):
+    """把 text/uri-list 原始字节记为文件历史；内容无效时返回 False。"""
     if not raw:
         return False
     raw = raw.rstrip(b"\x00").strip()
     if not raw:
         return False
-    lines = [x.strip() for x in raw.decode("utf-8", "replace").splitlines() if x.strip() and not x.startswith("#")]
+    try:
+        text = raw.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        return False
+    if _is_binary_like_text(text) or "\ufffd" in text:
+        return False
+    lines = [x.strip() for x in text.splitlines() if x.strip() and not x.strip().startswith("#")]
+    if not lines:
+        return False
+    for line in lines:
+        if ("://" not in line) and (not line.startswith("file:")):
+            return False
     names = []
     for line in lines:
         try:
@@ -605,6 +698,17 @@ def handle_files(types, stdin_data):
     return True
 
 
+def handle_files(types, stdin_data):
+    # 优先复用 stdin（已是合法 uri-list 时省去一次 wl-paste）；否则按明确类型重读
+    if _looks_like_uri_list(stdin_data):
+        raw = stdin_data
+    else:
+        raw = paste_bytes("text/uri-list", timeout=PASTE_TIMEOUT) if "text/uri-list" in types else b""
+    if not raw:
+        raw = stdin_data
+    return record_files_raw(raw)
+
+
 def do_record():
     """由 wl-paste --watch 调用，剪贴板内容从 stdin 传入。"""
     if not os.path.exists(DB_PATH):
@@ -618,6 +722,16 @@ def do_record():
     if quick_mime:
         handle_image([quick_mime], data)
         return 0
+    # 个别应用写入剪贴板的 PNG 缺少首字节 0x89，CRC 校验通过时补回后按图片记录
+    repaired = _repair_png_payload(data)
+    if repaired is not None:
+        handle_image(["image/png"], repaired)
+        return 0
+    # 剪贴板只声明 application/octet-stream 等非 image/* 类型时按内容魔数识别图片
+    sniffed = _sniff_image_mime(data)
+    if sniffed:
+        handle_image([sniffed], data)
+        return 0
     types = list_types()
 
     if any(t.startswith("image/") for t in types):
@@ -626,8 +740,8 @@ def do_record():
         return 0
 
     if "text/uri-list" in types:
-        handle_files(types, data)
-        return 0
+        if handle_files(types, data):
+            return 0
 
     rich = "text/html" in types
     html_from_stdin = None
@@ -663,6 +777,14 @@ def do_record():
         return 0
     if len(text) < MIN_LEN or not text.strip():
         return 0
+    # 含 NUL/控制字符的二进制负载（如被误当文本的图片数据）不记入文本历史
+    if _is_binary_like_text(text):
+        return 0
+    if not rich:
+        file_payload = _file_uri_text_payload(text)
+        if file_payload is not None:
+            record_files_raw(file_payload)
+            return 0
     html = None
     if rich:
         h = None
